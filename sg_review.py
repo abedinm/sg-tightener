@@ -1892,12 +1892,33 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     by_class: dict[str, dict] = {"refused": {}, "active": {}}  # kind -> (class, category) -> bin -> sources
     port_use: dict[tuple, dict] = {}  # (proto, port) -> kind -> category -> sources
 
+    cat_of: dict[str, str] = {}  # source -> its category: asked once per source, not for each of millions of rows
+
     def note_port(kind: str, src: str, b: int, proto, port: int) -> None:
-        cat = lab(src)["cat"]
-        by_class[kind].setdefault((_port_cls(str(proto), port), cat), {}).setdefault(b, set()).add(src)
-        use = port_use.setdefault((str(proto), port), {"refused": {}, "active": {}})
-        use[kind].setdefault(cat, set()).add(src)
-    accepted_rows = []  # (src, dst, eni, proto, dport, flows, chunk)
+        cat = cat_of.get(src)
+        if cat is None:
+            cat = cat_of[src] = lab(src)["cat"]
+        sp = str(proto)
+        m = by_class[kind]
+        k = (_port_cls(sp, port), cat)
+        bins_of = m.get(k)
+        if bins_of is None:
+            bins_of = m[k] = {}
+        got = bins_of.get(b)
+        if got is None:
+            got = bins_of[b] = set()
+        got.add(src)
+        use = port_use.get((sp, port))
+        if use is None:
+            use = port_use[(sp, port)] = {"refused": {}, "active": {}}
+        got = use[kind].get(cat)
+        if got is None:
+            got = use[kind][cat] = set()
+        got.add(src)
+    # accepted rows, one per (source, destination, interface, protocol, port) with its flows summed and the first
+    # and last moment seen: everything the rules and the verdicts take from them. A row per slice, a year of them,
+    # held millions of tuples (and every slice) for the whole build.
+    accepted: dict[tuple, list] = {}
     egress_seen: dict[str, dict] = {}  # eni -> (proto, port) -> destination -> flows, from `read --egress`
     egress_read = 0
     region_first: dict[str, int] = {}
@@ -1907,27 +1928,45 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         if c["st"] == "cut":
             cut_regions.add(c["r"])
         pub_cut += bool(c.get("pc"))
-        b = (c["s"] - start) // step if c["s"] >= start else None
+        cs, ce = c["s"], c["e"]
+        b = (cs - start) // step if cs >= start else None
         in_view = b is not None and 0 <= b < nbins
-        for src, dst, eni, proto, dport, action, flows in c["rows"]:
+        day = cs // DAY
+        for src, dst, eni, proto, dport, action, flows in c["rows"]:  # millions of rows: each step here counts
             if not src:
                 continue
             seen.add(src)
-            if c["s"] < first_seen.get(src, c["s"] + 1):
-                first_seen[src] = c["s"]
+            fs = first_seen.get(src)
+            if fs is None or cs < fs:
+                first_seen[src] = cs
             if not relevant(eni, src, dst):
                 continue
             if action == "ACCEPT":
-                accepted_rows.append((src, dst, eni, str(proto), dport, flows, c))
+                ak = (src, dst, eni, str(proto), dport)
+                x = accepted.get(ak)
+                if x is None:
+                    accepted[ak] = [cs, ce, flows]
+                else:
+                    if cs < x[0]:
+                        x[0] = cs
+                    if ce > x[1]:
+                        x[1] = ce
+                    x[2] += flows
                 if dport >= EPHEMERAL and not (
                         covers[k] if (k := (eni, proto, dport)) in covers
                         else covers.setdefault(k, _rule_covers(groups, enis.get(eni), proto, dport))):
                     continue  # replies to the account's own connections
-                a = act.setdefault(src, {"bins": set(), "flows": 0, "first": c["s"], "last": c["e"], "days": set(),
-                                         "targets": {}, "today": False})  # fmt: skip
-                a["days"].add(c["s"] // DAY)
-                a["first"], a["last"] = min(a["first"], c["s"]), max(a["last"], c["e"])
-                a["today"] = a["today"] or c["s"] >= today
+                a = act.get(src)
+                if a is None:  # (setdefault built this dict for every row only to throw it away)
+                    a = act[src] = {"bins": set(), "flows": 0, "first": cs, "last": ce, "days": set(),
+                                    "targets": {}, "today": False}  # fmt: skip
+                a["days"].add(day)
+                if cs < a["first"]:
+                    a["first"] = cs
+                if ce > a["last"]:
+                    a["last"] = ce
+                if not a["today"] and cs >= today:
+                    a["today"] = True
                 if in_view:
                     a["bins"].add(b)
                     a["flows"] += flows
@@ -1956,6 +1995,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                 note_port("refused", src, b, proto, port)
 
     seen_iv = sg_ipintel.merge([(n, n) for n in map(_ip, seen) if n is not None])
+    # (src, dst, eni, proto, dport, flows, {"s": first, "e": last}): shaped as the rows were, one per key
+    accepted_rows = [(*k, x[2], {"s": x[0], "e": x[1]}) for k, x in accepted.items()]
+    del accepted
 
     # ---- the three series
     def zeros():
@@ -2021,15 +2063,21 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     # entries (CloudTrail), group by group, so a widening elsewhere does not hide a fix and nothing else counts
     fixed_series, fixed_groups = [0] * nbins, [0] * nbins
     prev_group: dict[str, int] = {}
+    # a group whose rules never changed has the same entries in every period: worked out once, not per period
+    static = {g["id"]: (g["region"], frozenset(x[3] for x in now_entries[g["id"]] if x[3] != "0.0.0.0/0"))
+              for g in logged_groups if not ev_by_group.get(g["id"])}  # fmt: skip
+    union_memo: dict[tuple, frozenset] = {}  # an interface's groups' entries -> their union
     for i, t0 in enumerate(bins):
         t = min(t0 + step, end)
         total = [0] * len(CATS)
         gkeys: dict[str, frozenset] = {}
         for g in logged_groups:
-            state, known = _state_at(now_entries[g["id"]], ev_by_group.get(g["id"], []), t)
-            if not known:
-                frozen_groups.add(g["id"])
-            key = (g["region"], frozenset(x[3] for x in state if x[3] != "0.0.0.0/0"))
+            key = static.get(g["id"])
+            if key is None:
+                state, known = _state_at(now_entries[g["id"]], ev_by_group.get(g["id"], []), t)
+                if not known:
+                    frozen_groups.add(g["id"])
+                key = (g["region"], frozenset(x[3] for x in state if x[3] != "0.0.0.0/0"))
             gkeys[g["id"]] = key[1]
             if key not in memo:
                 iv = sg_ipintel.merge([v for src in key[1] for v in expand(src, key[0])])
@@ -2048,7 +2096,10 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         for k, n in zip(CATS, total):
             over_series[k][i] = n
         for e in asset_enis:
-            akey = (enis[e]["region"], frozenset().union(*(gkeys.get(gid, frozenset()) for gid in enis[e]["groups"])))
+            parts = (enis[e]["region"], *(gkeys.get(gid, frozenset()) for gid in enis[e]["groups"]))
+            akey = union_memo.get(parts)
+            if akey is None:
+                akey = union_memo[parts] = (parts[0], frozenset().union(*parts[1:]))
             if akey not in asset_memo:
                 iv = sg_ipintel.merge([v for src in akey[1] for v in expand(src, akey[0])])
                 asset_memo[akey] = sg_ipintel.size(sg_ipintel.subtract(iv, seen_iv))
@@ -2486,10 +2537,12 @@ def _rule_covers(groups: dict, eni: dict | None, proto, port: int) -> bool:
 
 
 def _refused(rej: dict, src: str, b: int, c: dict, flows: int, target: tuple) -> dict:
-    r = rej.setdefault(src, {"bins": set(), "flows": 0, "first": c["s"], "last": c["e"], "targets": {}, "tt": {}})
+    r = rej.get(src)
+    if r is None:
+        r = rej[src] = {"bins": set(), "flows": 0, "first": c["s"], "last": c["e"], "targets": {}, "tt": {}, "bf": {}}
     r["bins"].add(b)
     r["flows"] += flows
-    bf = r.setdefault("bf", {})
+    bf = r["bf"]
     bf[b] = bf.get(b, 0) + flows
     r["first"], r["last"] = min(r["first"], c["s"]), max(r["last"], c["e"])
     r["targets"][target] = r["targets"].get(target, 0) + flows
@@ -3641,6 +3694,18 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
     seen_ints = sorted(n for n in map(_ip, seen) if n is not None)
     seen6 = {a for a in map(_addr6, seen) if a is not None}
     ext_iv = {k: lab.cat_iv[k] for k in EXTERNAL_CATS}  # the public internet: AWS, SaaS and partners, everyone else
+    in_vpc_memo: dict[tuple, dict] = {}  # VPC ranges -> deleted interfaces' rows to them, by port, sorted by source
+
+    def _within(lst: list, ivs) -> list:
+        """The items of ``lst`` (sorted by their first field, an IPv4 address as a number) inside ``ivs``."""
+        got = []
+        for a, b in ivs:
+            i = bisect.bisect_left(lst, (a,))
+            while i < len(lst) and lst[i][0] <= b:
+                got.append(lst[i])
+                i += 1
+        return got
+
     out = []
     for g in groups.values():
         if not g["enis"]:
@@ -3652,9 +3717,20 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
         since = max([region_first.get(g["region"], end)] + created)
         days = max(0, (end - since) / DAY)
         rows = [r for e in g["enis"] for r in by_eni.get(e, [])]
-        by_port: dict[tuple, list] = {}  # (protocol, port) -> (source as a number, source, flows, end)
-        for src, _dst, _eni, proto, dport, flows, c in rows:
-            by_port.setdefault((proto, dport), []).append((_ip(src), src, flows, c["e"]))
+        by_port: dict[tuple, list] = {}  # (protocol, port) -> (source as a number, order, source, flows, end)
+        for i, (src, _dst, _eni, proto, dport, flows, c) in enumerate(rows):
+            n = _ip(src)
+            if n is not None:  # an IPv6 source: _rule_row6's
+                by_port.setdefault((proto, dport), []).append((n, i, src, flows, c["e"]))
+        for got in by_port.values():
+            got.sort(key=lambda x: x[0])
+        vkey = tuple(vpc_iv)
+        if vkey not in in_vpc_memo:  # whether a deleted interface's row went into this VPC: the same for every rule
+            in_vpc_memo[vkey] = {
+                k: sorted(((n, src) for n, src, d in got if n is not None and d is not None
+                           and any(a <= d <= b for a, b in vpc_iv)), key=lambda x: x[0])
+                for k, got in deleted_by_port.items()}  # fmt: skip
+        deleted_here = in_vpc_memo[vkey]
         own6 = next((v.get("cidrs6") or [] for v in snap.get("vpcs") or [] if v["id"] == g["vpc"]), [])
         lb_public = public_lb(g, snap)
         pending: list = []  # IPv4 rules to narrow: suggested together, sharing the group's rule budget
@@ -3677,18 +3753,15 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
                     if not port_matches(rule, proto, dport):
                         continue
                     hit = False
-                    for n, src, flows, e in got:
-                        if n is not None and any(a <= n <= b for a, b in ivs):
-                            h = here.setdefault(src, [0, 0])
-                            h[0] += flows
-                            h[1] = max(h[1], e)
-                            hit = True
+                    for _n, _i, src, flows, e in sorted(_within(got, ivs), key=lambda x: x[1]):  # in the rows' order
+                        h = here.setdefault(src, [0, 0])
+                        h[0] += flows
+                        h[1] = max(h[1], e)
+                        hit = True
                     if hit:
                         dports.add((str(proto), int(dport)))
-                unattr = {src for (proto, dport), got in deleted_by_port.items() if port_matches(rule, proto, dport)
-                          for n, src, d in got
-                          if n is not None and any(a <= n <= b for a, b in ivs)
-                          and d is not None and any(a <= d <= b for a, b in vpc_iv)}  # fmt: skip
+                unattr = {src for (proto, dport), got in deleted_here.items() if got and port_matches(rule, proto, dport)
+                          for _n, src in _within(got, ivs)}  # fmt: skip
                 n_seen = sum(bisect_right(seen_ints, b) - bisect_right(seen_ints, a - 1) for a, b in ivs)
                 never_iv = sg_ipintel.subtract(ivs, seen_iv)
                 never = sg_ipintel.size(never_iv)
