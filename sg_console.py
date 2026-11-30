@@ -3689,7 +3689,7 @@ def _read_child(data_dir: str, account: str, name: str, creds: tuple, region: st
     try:
         sess = sg_review.SafeSession(boto3.Session(aws_access_key_id=creds[0], aws_secret_access_key=creds[1],
                                                    aws_session_token=creds[2], region_name=region))  # fmt: skip
-        doc = sg_review.load(account) or sg_review.new_doc(account, name)
+        doc = sg_review.load_for_read(account) or sg_review.new_doc(account, name)
         state = sg_review.run_read(sess, doc, tasks, days, now, orphaned,
                                    lambda d, t, n, secs=0: out.put(("p", d, t, n, secs)))  # fmt: skip
         out.put(("done", {"done": state["done"], "bytes": state["bytes"], "secs": state.get("secs", 0)}))
@@ -3715,7 +3715,7 @@ def read_slices(account: str, name: str, sess, tasks: list, days: int, now: floa
 
     creds = _frozen(sess) if READ_PROCS and getattr(sg_review.run_read, "__module__", "") == "sg_review" else None
     if not creds:  # in this process (a test's stand-in read, or a session without plain credentials)
-        doc = sg_review.load(account) or sg_review.new_doc(account, name)
+        doc = sg_review.load_for_read(account) or sg_review.new_doc(account, name)
         try:
             return sg_review.run_read(sess, doc, tasks, days, now, stop.is_set, progress)
         finally:

@@ -945,6 +945,17 @@ def load(account: str, rows: bool = True) -> dict | None:
     return doc
 
 
+def load_for_read(account: str) -> dict | None:
+    """An account's read to add slices to, without the flow-log rows of the slices already saved: a read only
+    adds slices, and save never writes a saved slice again, so those rows are never needed. Held in every read
+    process at once they were most of a gigabyte each and pushed the Mac into swap. Loaded with its rows only
+    while they still need folding (fold_replies, once per account)."""
+    doc = load(account, rows=False)
+    if doc is not None and not doc.get("replies_folded"):
+        doc = load(account)
+    return doc
+
+
 def save(doc: dict) -> None:
     _check(doc["account"])
     doc.setdefault("reads", [])

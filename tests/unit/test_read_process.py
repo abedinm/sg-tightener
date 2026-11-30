@@ -2,12 +2,15 @@
 accounts are read (24 reads in its own process held its interpreter lock, and a page took a minute)."""
 
 import threading
+import time
 
 import boto3
 import pytest
 
 import sg_console
 import sg_review
+
+T = (int(time.time()) // 3600 - 48) * 3600  # two days ago: inside the 12 months kept
 
 
 def _sess():
@@ -35,3 +38,29 @@ def test_a_session_without_credentials_reads_here():
 
     assert sg_console._frozen(Fake()) is None
     assert sg_console._frozen(object()) is None
+
+
+def test_a_read_adds_to_the_account_without_loading_or_losing_its_saved_rows():
+    acct = "111122225555"
+    doc = sg_review.new_doc(acct, "Test")
+    doc["replies_folded"] = 1
+    doc["chunks"].append({"r": "eu-west-1", "s": T, "e": T + 600, "st": "ok", "b": 5, "pub": [], "pc": False,
+                          "rows": [["10.0.0.1", "10.0.0.2", "eni-1", 6, 443, "ACCEPT", 3]]})
+    sg_review.save(doc)
+    got = sg_review.load_for_read(acct)
+    assert got["chunks"] and "rows" not in got["chunks"][0], "the saved rows stay in the database"
+    got["chunks"].append({"r": "eu-west-1", "s": T + 600, "e": T + 1200, "st": "ok", "b": 5, "pub": [], "pc": False,
+                          "rows": [["10.0.0.3", "10.0.0.2", "eni-1", 6, 22, "REJECT", 1]]})
+    sg_review.save(got)
+    rows = [r for c in sg_review.load(acct)["chunks"] for r in c["rows"]]
+    assert len(rows) == 2, "the old slice's rows survive a save of a doc loaded without them"
+
+
+def test_rows_still_to_fold_are_loaded():
+    acct = "111122226666"
+    doc = sg_review.new_doc(acct, "Test")
+    doc.pop("replies_folded")  # saved before 5.24.0
+    doc["chunks"].append({"r": "eu-west-1", "s": T, "e": T + 600, "st": "ok", "b": 5, "pub": [], "pc": False,
+                          "rows": [["10.0.0.1", "10.0.0.2", "eni-1", 6, 443, "ACCEPT", 3]]})
+    sg_review.save(doc)
+    assert sg_review.load_for_read(acct)["chunks"][0]["rows"]
