@@ -2129,6 +2129,8 @@ class Console:
                           "are in the console, but there is no traffic to review (turn on VPC flow logs)")  # fmt: skip
                 self._refused_cache.clear()
                 return
+            if self._batch_stopped(job):  # Stop pressed while this one was being priced: it is not offered, where
+                return  # it used to wait for a yes until the slowest one being priced was done (Stop cancelled it)
             est = sg_review.estimate(doc, job["account"], with_logs, now)
             hours = sum(x[2] - x[1] for x in tasks) / 3600
             cost = est["rate"] * hours * 3600 / 1e9 * sg_review.INSIGHTS_PER_GB if est["rate"] is not None else None
