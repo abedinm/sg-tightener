@@ -3711,9 +3711,6 @@ def read_slices(account: str, name: str, sess, tasks: list, days: int, now: floa
                 progress=None) -> dict:
     """sg_review.run_read for one account, in a process of its own when the session's credentials can go with it,
     so the console keeps answering pages while many accounts are read. The same result: {done, bytes, secs}."""
-    import queue
-
-    import sg_ipintel
     import sg_review
 
     creds = _frozen(sess) if READ_PROCS and getattr(sg_review.run_read, "__module__", "") == "sg_review" else None
