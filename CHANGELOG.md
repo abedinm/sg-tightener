@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.62.0 - 2026-11-30
+
 - **A read of many accounts can no longer take over the Mac** (it filled 29 GB of memory and swap and the Mac had to be restarted):
   - each read process drops the rows it has saved, so it holds a dozen slices' rows, not a week of an account's;
   - at most 2 accounts are read at once on a 32 GB Mac (was 8), and a second one starts only while macOS reports memory to spare; pricing works 6 accounts at a time (was 24);
