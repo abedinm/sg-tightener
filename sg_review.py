@@ -959,9 +959,12 @@ def stamps() -> dict[str, float]:
     return {a: t for a, t in sg_store.review_stamps().items() if _ACCT_RE.fullmatch(a)}
 
 
-def load(account: str, rows: bool = True) -> dict | None:
-    """An account's read; ``rows=False`` leaves out the flow-log rows (never save a doc loaded that way)."""
-    doc = sg_store.review_load(_check(account), doc_schema=SCHEMA, rows=rows)
+def load(account: str, rows: bool = True, within: tuple[float, float] | None = None) -> dict | None:
+    """An account's read; ``rows=False`` leaves out the flow-log rows (never save a doc loaded that way), and
+    ``within`` (start, end) keeps them only for the slices wholly inside that window (never save that either)."""
+    doc = sg_store.review_load(_check(account), doc_schema=SCHEMA, rows=rows, within=within)
+    if doc and rows and within and not doc.get("replies_folded"):  # folding needs every row: load them all
+        doc = sg_store.review_load(_check(account), doc_schema=SCHEMA, rows=True)
     if doc and rows:
         fold_replies(doc)  # saved with the account's next read; `sg_review.py fold-replies` saves every account now
     return doc

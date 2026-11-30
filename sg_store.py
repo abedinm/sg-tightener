@@ -443,7 +443,8 @@ def _share(rows, seen: dict) -> None:
                     r[i] = get(v, v)
 
 
-def review_load(account: str, schema: str | None = None, doc_schema: int = 1, rows: bool = True) -> dict | None:
+def review_load(account: str, schema: str | None = None, doc_schema: int = 1, rows: bool = True,
+                within: tuple[float, float] | None = None) -> dict | None:
     """An account's read. Without ``rows`` each slice comes without its flow-log rows (what was read, when, and
     its state only): a fraction of the memory, for reports that need no traffic."""
     d = db(schema)
@@ -457,9 +458,14 @@ def review_load(account: str, schema: str | None = None, doc_schema: int = 1, ro
         chunks = []
         # without rows: the slice's own small copy (meta), or for a slice saved before it had one, the whole slice
         # unpacked and its rows dropped (2.3 s for a large account, where meta takes milliseconds)
-        cols = "data" if rows else "COALESCE(meta, data - 'rows' - 'pub' - 'rst')"
+        light = "COALESCE(meta, data - 'rows' - 'pub' - 'rst')"
+        cols = "data" if rows else light
+        args: tuple = (account, cutoff)
+        if rows and within:  # rows only for the slices wholly inside the window: the rest as they are without
+            cols = f"CASE WHEN s >= ? AND e <= ? THEN data ELSE {light} END"
+            args = (int(within[0]), int(within[1]), account, cutoff)
         sql = f"SELECT id, {cols} FROM review_slices WHERE account = ? AND e >= ? ORDER BY id"
-        for k, data in _stream(d, sql, (account, cutoff)) if rows else d.execute(sql, (account, cutoff)):
+        for k, data in _stream(d, sql, args) if rows else d.execute(sql, args):
             data["k"] = k
             if rows:
                 _share(data.get("rows"), seen)

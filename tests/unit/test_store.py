@@ -162,3 +162,19 @@ def test_a_load_without_rows_reads_each_slices_light_copy_and_old_slices_get_one
     assert sg_store.backfill_slice_meta(pause=0) >= 1
     got = sg_review.load(acct, rows=False)["chunks"][0]
     assert "rows" not in got and got["b"] == 5
+
+
+def test_a_windowed_load_has_rows_only_inside_the_window():
+    import time as _t
+
+    import sg_review
+
+    acct = "111122229999"
+    doc = sg_review.new_doc(acct, "t")
+    now = int(_t.time()) // 3600 * 3600
+    for h in (3, 2, 1):
+        doc["chunks"].append({"r": "eu-west-1", "s": now - h * 3600, "e": now - (h - 1) * 3600, "st": "ok", "b": 1,
+                              "pc": False, "rows": [["10.0.0.1", "10.0.0.2", "eni-1", 6, 443, "ACCEPT", h]]})
+    sg_review.save(doc)
+    got = sg_review.load(acct, within=(now - 2 * 3600, now))
+    assert [bool(c.get("rows")) for c in sorted(got["chunks"], key=lambda c: c["s"])] == [False, True, True]

@@ -502,9 +502,14 @@ class Console:
         """One source's resets, connections and the group changes around them, hour by hour (sg_review.reset_detail)."""
         import sg_review
 
-        doc = sg_review.load(account)
-        if not doc:
+        light = sg_review.load(account, rows=False)
+        if not light:
             raise ConsoleError(404, f"account {account} has not been read yet")
+        ok = [c["e"] for c in light["chunks"] if c["st"] in ("ok", "cut")]
+        span = sg_review.RANGES.get(range_key, sg_review.RANGES["1m"])[0]
+        # the rows of the range shown (and a week before it, for the slices it starts inside), not the year's
+        within = (max(ok) - span - 7 * sg_review.DAY, max(ok) + sg_review.DAY) if ok else None
+        doc = sg_review.load(account, within=within)
         return {"account": account, **sg_review.reset_detail(doc, src, range_key, sg_review.load_names())}
 
     def group_detail(self, body: dict) -> dict:
@@ -514,15 +519,16 @@ class Console:
         import sg_review
 
         account, region, gid = _need(body, "account"), _need(body, "region"), _need(body, "group")
-        doc = sg_review.load(account)
-        if not doc:
+        light = sg_review.load(account, rows=False)
+        if not light:
             raise ConsoleError(404, f"account {account} has not been read yet")
         try:
             start = float(body["from"]) if body.get("from") is not None else None
             end = float(body["to"]) if body.get("to") is not None else None
         except (TypeError, ValueError):
             raise ConsoleError(400, "from and to are epoch seconds")
-        start, end = sg_remediate.bounds(doc, int(body.get("days") or sg_remediate.DEFAULT_DAYS), start, end)
+        start, end = sg_remediate.bounds(light, int(body.get("days") or sg_remediate.DEFAULT_DAYS), start, end)
+        doc = sg_review.load(account, within=(start, end))  # the window's rows only: it reads no others
         rules = [r for r in body.get("rules") or [] if isinstance(r, dict) and {"proto", "from", "to", "source"} <= set(r)]
         return {"account": account, **sg_review.group_detail(doc, region, gid, rules, start, end, sg_review.load_names())}
 
@@ -3800,7 +3806,11 @@ def _plan_job(account: str, days: int, groups: dict, assets: dict, start, end) -
     """One account's remediation plan, from its stored flow logs. A top-level function: it runs in its own process."""
     import sg_review
 
-    doc = sg_review.load(account)
+    light = sg_review.load(account, rows=False)  # when the read ends, to know the window
+    if not light:
+        return None
+    # the rows of the window only: a plan reads 90 days, and loading the year peaked near 8 GB
+    doc = sg_review.load(account, within=sg_remediate.bounds(light, int(days), start, end))
     if not doc:
         return None
     out = sg_remediate.plan(doc, int(days), groups, assets, start, end)
