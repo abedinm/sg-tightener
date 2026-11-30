@@ -1593,14 +1593,101 @@ class Console:
                     st.close()
             except Exception:  # noqa: BLE001 - names are a nicety
                 pass
-            for kind, range_key in WARM:
-                if stop.is_set():
-                    return
-                try:
-                    self._reports_now(kind, range_key, names if kind == "macro" else {}, False)
-                except Exception:  # noqa: BLE001 - the page builds what is missing
-                    LOG.exception("warming %s %s failed", kind, range_key)
+            if stop.is_set():
+                return
+            try:
+                self._warm_round(names)
+            except Exception:  # noqa: BLE001 - the page builds what is missing
+                LOG.exception("warming the reports failed")
             stop.wait(WARM_EVERY)
+
+    def _warm_round(self, names: dict, views=WARM) -> None:
+        """Bring every view in ``views`` up to date, account by account: each account is loaded once for all the
+        views it needs (a build per view loaded every account's rows eight times over), in processes of their own.
+        Each view's lock is held meanwhile, so a page waits for these rows instead of building them again."""
+        import sg_review
+
+        gates = []
+        with self._report_lock:
+            for v in views:
+                gates.append(self._report_gates.setdefault(v, threading.Lock()))
+        for g in gates:  # always taken in WARM's order: no two holders wait on each other
+            g.acquire()
+        try:
+            now, need, stamps = time.time(), {}, {}
+            with self._report_lock:
+                cache = self._report_cache()
+                for account, mtime in sorted(sg_review.stamps().items()):
+                    stamps[account] = mtime
+                    for kind, range_key in views:
+                        hit = cache.get(f"{kind}|{range_key}|{account}")
+                        fresh = hit and not (kind in AGES and now - hit["at"] > AGES[kind]) and (
+                            hit["mtime"] == mtime or (now - mtime < SETTLING and now - hit["at"] < SETTLING))
+                        if not fresh:
+                            need.setdefault(account, []).append((kind, range_key))
+            if not need:
+                return
+            items = [(a, names.get(a, ""), vs) for a, vs in need.items()]
+            got = self._build_many(items)
+            with self._report_lock:
+                cache = self._report_cache()
+                keys = []
+                for account, rows in got.items():
+                    for (kind, range_key), (row, err, _secs) in rows.items():
+                        if err:  # not kept: an error is not "no flow logs", and the next build tries again
+                            continue
+                        key = f"{kind}|{range_key}|{account}"
+                        cache[key] = {"mtime": stamps[account], "at": now, "row": row}
+                        keys.append(key)
+                self._save_report_cache(keys)
+        finally:
+            for g in reversed(gates):
+                g.release()
+
+    def _build_many(self, items: list[tuple[str, str, list]]) -> dict:
+        """{account: {(kind, range): (row, error, seconds)}}, built a whole account at a time in processes of their
+        own, within the memory budget; progress is counted under every view built, for the page and the log."""
+        import sg_review
+
+        views = sorted({v for _, _, vs in items for v in vs})
+        st = {"todo": len(items), "done": 0, "failed": 0, "errors": [], "started": time.time(), "finished": None,
+              "failed_accounts": set()}
+        for kind, range_key in views:
+            self._builds[f"{kind}|{range_key}"] = st
+        LOG.info("building %d report view(s) for %d account(s)", len(views), len(items))
+        out: dict = {}
+
+        def took(account, rows):
+            st["done"] += 1
+            errs = [(v, e) for v, (_r, e, _s) in rows.items() if e]
+            if errs:
+                st["failed"] += 1
+                st["failed_accounts"].add(account)
+                st["errors"] = (st["errors"] + [{"account": account, "error": f"{v[0]} {v[1]}: {e}", "at": time.time()}
+                                                for v, e in errs])[-5:]  # fmt: skip
+            out[account] = rows
+
+        try:
+            if REPORTS_WAIT or getattr(sg_review.report_row, "__module__", "") != "sg_review":  # tests: here
+                for x in items:
+                    took(x[0], sg_review.report_rows_safe(x))
+            else:
+                import multiprocessing
+
+                with REPORT_GATE:
+                    n = HEAVY.take(min(REPORT_PROCS, len(items)))
+                    try:
+                        with multiprocessing.get_context("spawn").Pool(n, maxtasksperchild=4,
+                                                                       **_child_data_dir(nice=True)) as pool:  # fmt: skip
+                            for x, rows in zip(items, pool.imap(sg_review.report_rows_safe, items, chunksize=1)):
+                                took(x[0], rows)
+                    finally:
+                        HEAVY.give(n)
+        finally:
+            st["finished"] = time.time()
+            LOG.info("built %d report view(s): %d of %d account(s) in %.0f s, %d failed", len(views), st["done"],
+                     st["todo"], st["finished"] - st["started"], st["failed"])  # fmt: skip
+        return out
 
     def _report_cache(self) -> dict:
         if self._reports_mem is None:

@@ -5043,12 +5043,12 @@ def private_ip(ip: str) -> bool:
 _ULA = ipaddress.ip_network("fc00::/7")
 
 
-def _refused_trend(doc: dict) -> dict | None:
+def _refused_trend(doc: dict, share: dict | None = None) -> dict | None:
     """The last day's refused traffic against the day before, from the week's six-hour bins: the sum over the last
     four bins of the distinct addresses refused in each, and the same for the four before. ``prev`` is None when the
     flow logs read do not reach back that far."""
     try:
-        rep = build(doc, "1w")
+        rep = build(doc, "1w", share=share)
     except Exception:  # noqa: BLE001 - the trend is a nicety; the day's rows are shown without it
         return None
     by = ((rep.get("series") or {}).get("by_group") or {}).get("refused") or {}
@@ -5072,11 +5072,40 @@ def report_row_safe(args: tuple) -> tuple:
         return None, f"{type(exc).__name__}: {exc}", time.time() - t
 
 
-def report_row(kind: str, account: str, name: str, range_key: str):
+def report_rows_safe(args: tuple) -> dict:
+    """{(kind, range): (row, error or None, seconds)} for one account's views, ``args`` (account, name, views): the
+    account is loaded once for all of them (a load per view read every account's rows eight times over), and what
+    the views have in common is worked out once."""
+    account, name, views = args
+    try:
+        doc = load(account, rows=any(k not in ("estimate", "flow") for k, _ in views))
+    except Exception as exc:  # every view of it fails alike, reported per account
+        LOG.exception("loading %s for its reports failed", account)
+        return {v: (None, f"{type(exc).__name__}: {exc}", 0.0) for v in views}
+    shares: dict = {}
+    out = {}
+    for kind, range_key in views:
+        t = time.time()
+        try:
+            out[(kind, range_key)] = (report_row(kind, account, name, range_key, doc=doc, shares=shares), None,
+                                      time.time() - t)  # fmt: skip
+        except Exception as exc:  # reported per account and view by the console
+            LOG.exception("report %s for %s failed", kind, account)
+            out[(kind, range_key)] = (None, f"{type(exc).__name__}: {exc}", time.time() - t)
+    return out
+
+
+_UNSET = object()
+
+
+def report_row(kind: str, account: str, name: str, range_key: str, doc=_UNSET, shares: dict | None = None):
     """One account's row for a console report ("macro" or "refused"), or None if none of its flow logs were read.
     A top-level function so the console can build many in parallel processes. "flow" is whether its flow
-    logs were read and over how many days, for every account."""
-    doc = load(account, rows=kind not in ("estimate", "flow"))  # those two need no traffic: a fraction of the memory
+    logs were read and over how many days, for every account. ``doc`` (already loaded) and ``shares`` (kept
+    across the views of one account) come from report_rows_safe."""
+    shares = {} if shares is None else shares
+    if doc is _UNSET:
+        doc = load(account, rows=kind not in ("estimate", "flow"))  # those two need no traffic: a fraction of the memory
     if kind == "estimate":  # what reading back each READ_DAYS would cost, from the bytes per second earlier reads scanned
         if not doc:
             return None
@@ -5095,7 +5124,7 @@ def report_row(kind: str, account: str, name: str, range_key: str):
         return None
     if kind == "macro":
         names = load_names()
-        rep = build(doc, range_key, names=names, assets=True)
+        rep = build(doc, range_key, names=names, assets=True, share=shares.setdefault("named", {}))
         row = macro_row(account, doc.get("name") or name, rep)
         try:
             row["egress"] = egress_summary(doc, names)
@@ -5108,10 +5137,10 @@ def report_row(kind: str, account: str, name: str, range_key: str):
             log.warning("resets for %s: %s", account, exc)
             row["resets"] = {"read": 0, "slices": 0, "error": str(exc)[:200]}
         return row
-    rep = build(doc, range_key)
+    rep = build(doc, range_key, share=shares.setdefault("plain", {}))
     name = doc.get("name", "")
     cov = rep.get("covered") or [1.0]
-    trend = _refused_trend(doc) if range_key == "24h" else None
+    trend = _refused_trend(doc, shares["plain"]) if range_key == "24h" else None
     return {"rows": refused_rows(account, name, rep, limit=1000), "trend": trend,
             "account": {"account": account, "name": name, "refused": rep["summary"]["refused"],
                         "attention": rep["summary"]["attention"], "end": rep.get("end"),

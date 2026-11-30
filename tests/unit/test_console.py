@@ -786,7 +786,7 @@ def test_spawned_plan_and_report_processes_use_the_consoles_data_directory(tmp_p
     assert got["initializer"] is sg_console._child_init and got["initargs"] == (str(tmp_path), False)
     import pathlib
     src = pathlib.Path(sg_console.__file__).read_text()
-    assert src.count("**_child_data_dir(") == 2, "both process pools"
+    assert src.count("**_child_data_dir(") == 3, "every process pool: plans, reports and whole-account reports"
     seen = []
     monkeypatch.setattr(sg_ipintel, "set_data_dir", seen.append)
     sg_console._child_init(str(tmp_path))
@@ -861,3 +861,17 @@ def test_stop_everything_stops_every_read_and_holds_the_schedule(console, monkey
     got = c.stop_all({})
     assert got["stopped"] == 1 and stop.is_set()
     assert c.schedule_tick(time.time()) == "", "the scheduled read does not start on its own after Stop everything"
+
+
+def test_warming_loads_each_account_once_for_every_view(tmp_path, monkeypatch):
+    loads = []
+    read_at = {"1": time.time() - 3600, "2": time.time() - 3600}
+    monkeypatch.setattr(sg_review, "stamps", lambda: dict(read_at))
+    monkeypatch.setattr(sg_review, "load", lambda a, rows=True: loads.append(a) or {"account": a, "chunks": [], "regions": {}})
+    monkeypatch.setattr(ipintel, "DATA_DIR", tmp_path / "data")
+    c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets("x"))
+    c._warm_round({}, views=(("estimate", "all"), ("flow", "all"), ("seen", "all")))
+    assert sorted(loads) == ["1", "2"], "one load per account, not one per view"
+    loads.clear()
+    c._warm_round({}, views=(("estimate", "all"), ("flow", "all"), ("seen", "all")))
+    assert loads == [], "rows kept until the account's read changes"
