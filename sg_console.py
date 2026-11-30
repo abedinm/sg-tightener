@@ -78,9 +78,11 @@ def _report_procs() -> int:
 
 REPORT_PROCS = int(os.environ.get("SG_REPORT_PROCS") or _report_procs())
 READ_PROCS = os.environ.get("SG_READ_PROCS", "1") != "0"  # each account's flow-log read in its own process
-# read processes at once: each holds its account's whole read (up to a few GB), and 24 at once pushed the Mac into
-# 13 GB of swap, so the database's VM stalled and every page waited on it. The other accounts queue for a turn.
-READ_PROC_MAX = int(os.environ.get("SG_READ_PROC_MAX") or max(2, min(8, (os.cpu_count() or 4) - 2, _mem_bytes() // (4 << 30))))
+# read processes at once. 24 pushed the Mac into 13 GB of swap and stalled the database; 8 still filled 29 GB of
+# memory and swap and the Mac had to be restarted (2026-11-30). Now at most a quarter of the cores and one per
+# 12 GB of memory (2 on a 32 GB, 10-core Mac), and another starts only while macOS reports memory to spare.
+READ_PROC_MAX = int(os.environ.get("SG_READ_PROC_MAX") or max(1, min(3, (os.cpu_count() or 4) // 4, _mem_bytes() // (12 << 30))))
+READ_MEM_FLOOR = 35  # kern.memorystatus_level, the share of memory macOS counts free: below it no second read starts
 READ_PROC_GATE = threading.BoundedSemaphore(READ_PROC_MAX)
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
 # A report kind whose rows changed shape since REPORT_CACHE_VERSION: only that kind is rebuilt (a single global bump
@@ -138,7 +140,7 @@ def _next_slot(cfg: dict, t: float) -> str:
     return next((s for at, s in _slots(cfg, t) + _slots(cfg, t, 1) if at > t), "")
 DEFAULT_DAYS = 7  # a read's default look back: 30 days across an OU can cost hundreds of dollars in Logs Insights
 FIRST_PASS = 86400  # an OU read does the last day of every account first, then goes further back
-BATCH_WORKERS = 24  # accounts read at once when reading an OU: each runs its own Logs Insights queries (its own quota)
+BATCH_WORKERS = 6  # accounts read at once when reading an OU: each runs its own Logs Insights queries (its own quota)
 JOBS_SHOWN = 1000
 LABEL = "com.sg-tightener.console"
 UNIT = "sg-console.service"
@@ -408,7 +410,7 @@ class Console:
                     "sso": bool(self.sso), "jobs": self.job_list(), "batch": self.batch_status(),
                     "approvals": st.approvals(), "db": str(st.path),
                     "apply_strategy": st.meta_get("apply_strategy", "room") or "room",
-                    "network": {**_network(), "wifi_only": bool(st.meta_get("wifi_only", False))},
+                    "network": {**_network(), "wifi_only": bool(st.meta_get("wifi_only", True))},
                     "verify": {"ok": ok, "entries": n, "why": why}, "accounts": list(accounts.values()),
                     "pending_requests": len(st.requests("pending"))}  # fmt: skip
         finally:
@@ -1023,7 +1025,8 @@ class Console:
         try:
             approvals = st.approvals()
             strategy = st.meta_get("apply_strategy", "room") or "room"
-            data_use = {"wifi_only": bool(st.meta_get("wifi_only", False)), "keep_prices": bool(st.meta_get("keep_prices", True))}
+            data_use = {"wifi_only": bool(st.meta_get("wifi_only", True)), "keep_prices": bool(st.meta_get("keep_prices", True)),
+                        "resume_after_restart": bool(st.meta_get("resume_after_restart", False))}
         finally:
             st.close()
         try:
@@ -1369,7 +1372,7 @@ class Console:
                     if body["strategy"] not in sg_db.APPLY_STRATEGIES:
                         raise ConsoleError(400, "strategy is one of " + ", ".join(sg_db.APPLY_STRATEGIES))
                     st.meta_set("apply_strategy", body["strategy"])
-                for k in ("wifi_only", "keep_prices"):
+                for k in ("wifi_only", "keep_prices", "resume_after_restart"):
                     if k in body:
                         st.meta_set(k, bool(body[k]))
                         LOG.info("setting %s now %s", k, bool(body[k]))
@@ -1514,6 +1517,8 @@ class Console:
             done = st.meta_get("schedule_done", "") or ""
         finally:
             st.close()
+        if time.time() - (getattr(self, "_halted", 0) or 0) < 12 * 3600:  # Stop everything: no read starts on its own
+            return ""
         if not cfg["on"]:
             return ""
         slot = _due_slot(cfg, t)
@@ -1924,6 +1929,8 @@ class Console:
     def resume_reads(self) -> list[dict]:
         """Carry on with the reads a restart interrupted. A confirmed one reads its hours still unread (never
         more than was agreed: what was read meanwhile is kept); an unconfirmed one is priced again."""
+        if not self._pref("resume_after_restart", False):
+            return []
         asked = self._reads()
         jobs = []
         for account, a in asked.items():
@@ -1990,7 +1997,7 @@ class Console:
 
     def metered_hold(self) -> str:
         """Why reads wait now: on a phone hotspot with "Read only on Wi-Fi" on ('' when they may go)."""
-        if not self._pref("wifi_only", False):
+        if not self._pref("wifi_only", True):  # on unless turned off: a read on a hotspot used its data up
             return ""
         n = _network()
         return (f"on {n['why']}: reads wait for Wi-Fi (Settings, Data use, Read only on Wi-Fi)") if n["metered"] else ""
@@ -2190,6 +2197,24 @@ class Console:
             self._refused_cache.clear()
             self._read_settled(job)
 
+    def stop_all(self, body: dict | None = None) -> dict:
+        """Stop everything this console is reading: the read of many accounts (priced or reading), every single
+        read, and their processes; the scheduled read waits 12 hours. What was read so far is kept."""
+        why = (body or {}).get("why") or "Stop everything pressed"
+        self._halted = time.time()
+        if self.batch and self.batch.get("status") in ("pricing", "running", "confirm"):
+            self.read_all_stop({})
+        stopped = 0
+        for job in list(self.jobs.values()):
+            if job["status"] in ("starting", "running", "confirm", "queued"):
+                try:
+                    self.read_stop({"id": job["id"]})
+                    stopped += 1
+                except ConsoleError:
+                    pass
+        self._rec("read", f"everything stopped: {why}", "warning", jobs=stopped)
+        return {"stopped": stopped, "batch": self.batch_status()}
+
     def read_stop(self, body: dict) -> dict:
         job = self._job(body)
         extra = self._job_extra.get(job["id"])
@@ -2367,7 +2392,12 @@ class Console:
         return True
 
     def resume_batch(self) -> None:
-        """After a restart: price again the read of many accounts that was under way (asked within 12 hours)."""
+        """After a restart: price again the read of many accounts that was under way (asked within 12 hours).
+        Only with "Carry on reads after a restart" on: a read carried on after the Mac restarted filled its memory
+        again, so by default a restart leaves it stopped and Read all carries on (hours read are not read twice)."""
+        if not self._pref("resume_after_restart", False):
+            LOG.info("a read a restart stopped is not carried on: press Read all to carry on")
+            return
         try:
             st = self.store()
             try:
@@ -3548,6 +3578,7 @@ def make_handler(console: Console, token: str, port: int):
                      "/api/reports/retry": console.reports_retry, "/api/tighten": console.set_tighten_prefs,
                      "/api/settings": console.set_settings, "/api/backup": console.backup_now, "/api/dsn-test": console.test_dsn,
                      "/api/read/all/stop": console.read_all_stop, "/api/keys/use": console.keys_use,
+                     "/api/stop_all": console.stop_all,
                      "/api/autostart": console.autostart, "/api/athena": console.set_athena,
                      "/api/database/start": console.database_start}.get(urlparse(self.path).path)  # fmt: skip
             if not route:
@@ -3601,7 +3632,7 @@ ACTION_NAMES = {
     "/api/sso/choose": "chose accounts", "/api/sso/signout": "signed out of AWS", "/api/net-reset": "reset the network check",
     "/api/read": "read one account", "/api/read/confirm": "confirmed a read", "/api/read/stop": "stopped a read",
     "/api/read/all": "read many accounts", "/api/read/all/confirm": "confirmed reading many accounts",
-    "/api/read/all/stop": "stopped reading many accounts", "/api/schedule": "changed the scheduled read",
+    "/api/read/all/stop": "stopped reading many accounts", "/api/stop_all": "stopped everything", "/api/schedule": "changed the scheduled read",
     "/api/reports/retry": "retried reports", "/api/settings": "changed settings", "/api/backup": "backed up the database",
     "/api/dsn-test": "tested a database connection", "/api/keys/use": "signed in with keys on this computer",
     "/api/autostart": "switched Always running", "/api/athena": "changed flow logs in S3 (Athena)", "/api/database/start": "started the database",
@@ -3691,10 +3722,30 @@ def _read_child(data_dir: str, account: str, name: str, creds: tuple, region: st
                                                    aws_session_token=creds[2], region_name=region))  # fmt: skip
         doc = sg_review.load_for_read(account) or sg_review.new_doc(account, name)
         state = sg_review.run_read(sess, doc, tasks, days, now, orphaned,
-                                   lambda d, t, n, secs=0: out.put(("p", d, t, n, secs)))  # fmt: skip
+                                   lambda d, t, n, secs=0: out.put(("p", d, t, n, secs)), keep_rows=False)  # fmt: skip
         out.put(("done", {"done": state["done"], "bytes": state["bytes"], "secs": state.get("secs", 0)}))
     except BaseException as exc:  # noqa: BLE001 - said to the console, which marks the read failed
         out.put(("err", f"{type(exc).__name__}: {exc}"[:500]))
+
+
+_READS = [0]  # read processes running now
+_READS_LOCK = threading.Lock()
+
+
+def _mem_free_pct() -> int:
+    """The share of memory macOS counts as free (kern.memorystatus_level, what Activity Monitor's memory pressure
+    shows), asked without starting a process; 100 where it is not known (not a Mac)."""
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        val, size = ctypes.c_uint(0), ctypes.c_size_t(4)
+        if libc.sysctlbyname(b"kern.memorystatus_level", ctypes.byref(val), ctypes.byref(size), None, 0) == 0:
+            return int(val.value)
+    except Exception:  # noqa: BLE001 - not known: no limit from it
+        return 100
+    return 100
 
 
 def _frozen(sess):
@@ -3721,12 +3772,21 @@ def read_slices(account: str, name: str, sess, tasks: list, days: int, now: floa
         finally:
             del doc
 
-    while not READ_PROC_GATE.acquire(timeout=1):  # a turn: as many reads at once as the memory holds
+    while True:  # a turn: as many reads at once as the memory holds
         if stop.is_set():
             return {"done": 0, "bytes": 0, "secs": 0}
+        if READ_PROC_GATE.acquire(timeout=1):
+            with _READS_LOCK:
+                if _READS[0] == 0 or _mem_free_pct() >= READ_MEM_FLOOR:  # the first read always goes
+                    _READS[0] += 1
+                    break
+            READ_PROC_GATE.release()
+            stop.wait(5)  # the Mac is short of memory: wait for a read to end
     try:
         return _read_in_process(account, name, sess, creds, tasks, days, now, stop, progress)
     finally:
+        with _READS_LOCK:
+            _READS[0] -= 1
         READ_PROC_GATE.release()
 
 
@@ -4363,6 +4423,8 @@ def _journal_start(console: Console, args) -> None:
         console._rec("network", f"network changed: {('phone hotspot' if new.get('metered') else 'Wi-Fi or wired' if new.get('metered') is False else 'not known')}"
                      f" (was {'phone hotspot' if old.get('metered') else 'Wi-Fi or wired' if old.get('metered') is False else 'not known'})",
                      interface=new.get("interface", ""), why=new.get("why", ""))  # fmt: skip
+        if new.get("metered") and console.metered_hold():  # reads use the hotspot's data: stopped, not carried on
+            console.stop_all({"why": "moved to a phone hotspot (Settings, Data use, Read only on Wi-Fi)"})
 
     _NET["hooks"].append(net)
     import sg_athena

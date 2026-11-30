@@ -64,3 +64,18 @@ def test_rows_still_to_fold_are_loaded():
                           "rows": [["10.0.0.1", "10.0.0.2", "eni-1", 6, 443, "ACCEPT", 3]]})
     sg_review.save(doc)
     assert sg_review.load_for_read(acct)["chunks"][0]["rows"]
+
+
+def test_a_read_process_keeps_only_unsaved_rows_in_memory():
+    doc = {"chunks": [{"k": 1, "rows": [[1]], "pub": [], "rst": []}, {"rows": [[2]]}]}
+    sg_review._shed_rows(doc)
+    assert doc["chunks"] == [{"k": 1}, {"rows": [[2]]}], "saved rows dropped, unsaved kept for the next save"
+
+
+def test_a_second_read_waits_while_the_mac_is_short_of_memory(monkeypatch):
+    monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 10)
+    monkeypatch.setattr(sg_console, "_READS", [1])  # one read running already
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    got = sg_console.read_slices("111122227777", "Test", _sess(), [], 1, 1_800_000_000.0, stop)
+    assert got == {"done": 0, "bytes": 0, "secs": 0}, "it never started, and Stop ended the wait"

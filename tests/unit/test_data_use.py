@@ -124,7 +124,7 @@ def test_on_a_hotspot_with_wifi_only_reads_wait(setup, monkeypatch):
     tmp_path, calls = setup
     monkeypatch.setattr(sg_console, "_network", lambda fresh=False: {"metered": True, "interface": "en0", "why": "a phone hotspot"})
     c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets(), sso=Chosen(ACCTS))
-    assert c.metered_hold() == "", "off by default"
+    assert "Wi-Fi" in c.metered_hold(), "on by default: a read on a hotspot used its data up"
     st = c.store()
     try:
         with st:

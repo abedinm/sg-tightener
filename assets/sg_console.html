@@ -589,7 +589,8 @@ section.nodata .card:not(.empty-state) { display: none; }
 <body>
 <div id="busy" role="progressbar" aria-label="Loading" hidden></div>
 <header>
-  <div class="bar"><h1>Security Group Console</h1><span class="who" id="who"></span><span class="who" id="mode"></span></div>
+  <div class="bar"><h1>Security Group Console</h1><span class="who" id="who"></span><span class="who" id="mode"></span><span class="who" id="stopAll" hidden><button class="btn danger" type="button" id="stopAllBtn">Stop everything</button> <button class="btn sm" type="button" id="stopAllWhy" aria-expanded="false">Explain</button></span></div>
+  <div class="bar small" id="stopAllHelp" hidden><p style="margin:0"><b>Stop everything</b> stops every flow-log read this console is running: the read of many accounts (while it is priced or reading), every single-account read, and the processes doing the reading. What was read so far is kept, and the next read skips those hours. The scheduled read does not start on its own for 12 hours. It shows while anything is being read or priced.</p></div>
   <nav role="tablist">
     <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
     <button role="tab" data-tab="accounts" aria-selected="false">Accounts</button>
@@ -727,10 +728,12 @@ section.nodata .card:not(.empty-state) { display: none; }
       <p class="small" id="stNetNow" style="margin:0 0 8px"></p>
       <div class="acts"><label class="switch"><input type="checkbox" id="stWifi" role="switch"> Read flow logs only on Wi-Fi (wait while on a phone hotspot)</label></div>
       <div class="acts"><label class="switch"><input type="checkbox" id="stKeep" role="switch"> Keep prices when the console restarts</label></div>
+      <div class="acts"><label class="switch"><input type="checkbox" id="stResume" role="switch"> Carry on reads after a restart</label></div>
       <div class="small" id="stNetHelp" hidden style="margin:8px 0 0">
-        <p><b>Read flow logs only on Wi-Fi</b>: while this Mac is on a phone hotspot (macOS marks it as a metered connection, or it is an iPhone Personal Hotspot), Read all, Read one, Read and the scheduled read wait, and a read a restart stopped is carried on only once back on Wi-Fi. A read already running carries on. Reports, the Risk overview and everything already read work as normal: they use no internet.</p>
-        <p><b>How much data</b>: AWS scans the flow logs on its side, so the gigabytes on the bill are not downloaded. What comes over the network is the security groups, interfaces and the query results: roughly 0.5 MB an account to price, a few MB an account to read.</p>
-        <p><b>Keep prices when the console restarts</b>: a read of many accounts is priced account by account (spend, security groups, flow-log plan). On: each price is kept as it is worked out, so after a restart (an upgrade, a crash) only the accounts not yet reached are priced again. Off: every account is priced again from the start.</p></div></div>
+        <p><b>Read flow logs only on Wi-Fi</b>: while this Mac is on a phone hotspot (macOS marks it as a metered connection, or it is an iPhone Personal Hotspot), Read all, Read one, Read and the scheduled read wait, and a read already running is stopped (what it read is kept). On unless you turn it off. Reports, the Risk overview and everything already read work as normal: they use no internet.</p>
+        <p><b>How much data</b>: AWS scans the flow logs on its side, so the gigabytes on the bill are not downloaded. What comes over the network is the security groups, interfaces and the query results: roughly 0.5 MB an account to price. Reading downloads every query's results, up to 10,000 rows a slice: a busy account read for a week can be gigabytes, far too much for a phone hotspot.</p>
+        <p><b>Keep prices when the console restarts</b>: a read of many accounts is priced account by account (spend, security groups, flow-log plan). On: each price is kept as it is worked out, so after a restart (an upgrade, a crash) only the accounts not yet reached are priced again. Off: every account is priced again from the start.</p>
+        <p><b>Carry on reads after a restart</b>: off (the default), a read the console's restart or the Mac's restart stopped stays stopped; press <b>Read all</b> to carry on, and the hours already read are not read again. On: the console prices it again and carries on by itself as it starts.</p></div></div>
     <div class="card" id="stS3"><div class="card-head"><h3 style="margin:0">Flow logs in S3 (Athena)</h3><button class="btn sm" type="button" id="stS3Why" aria-expanded="false">Explain</button></div>
       <div class="acts"><label class="switch"><input type="checkbox" id="s3On" role="switch"> Read flow logs delivered to S3, through Athena</label></div>
       <div class="acts" style="flex-wrap:wrap">
@@ -1257,6 +1260,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     $("who").innerHTML = user ? `Signed in as <b>${esc(user)}</b> <span class="muted small" title="${esc(p)}">(${esc(p.split("/")[1] || "")})</span>` : `Acting as ${esc(p)}`;
     $("mode").innerHTML = S.approvals ? '<span class="pill" style="--p:var(--good)">two-person approval on</span>' : '<span class="pill" style="--p:var(--bad)">approvals off</span>';
     $("pendingCount").hidden = !S.pending_requests; $("pendingCount").textContent = S.pending_requests;
+    drawStopAll();
     const allRegions = S.accounts.flatMap((a) => a.regions.map((r) => ({...r, account: a.account, name: a.name, mode: a.mode, reviewed: a.reviewed})))
       // Most relevant first: changes waiting, then most assets, rules, groups; ties by account name and region.
       .sort((x, y) => (y.pending || 0) - (x.pending || 0) || y.assets - x.assets || y.rules - x.rules || y.groups - x.groups
@@ -1515,7 +1519,7 @@ section.nodata .card:not(.empty-state) { display: none; }
       h = `<p>${loading(`Reading flow logs: ${b.read} of ${b.to_read} accounts done, ${k("running")} reading now · ${bytesTxt(b.bytes)} read, about ${money2(b.bytes / 1e9 * (EST ? EST.per_gb : 0.005))} of ${money2(b.cost)} spent${eta(b)}`)}</p><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><div class="tools"><button class="btn danger" id="bStop">Stop</button></div>`;
     }
     const NW = S.network || {};
-    if (NW.metered) h = `<p class="small"><span class="pill" style="--p:var(--warn)">phone hotspot</span> ${NW.wifi_only ? "<b>Reads wait for Wi-Fi</b> (Settings, Data use). A read already running carries on." : "Pricing uses about 0.5 MB an account and reading a few MB an account (AWS scans the logs on its side). To wait for Wi-Fi, turn on <b>Read flow logs only on Wi-Fi</b> in Settings, Data use."}</p>` + h;
+    if (NW.metered) h = `<p class="small"><span class="pill" style="--p:var(--warn)">phone hotspot</span> ${NW.wifi_only ? "<b>Reads wait for Wi-Fi</b> (Settings, Data use). A read running when the Mac moved to the hotspot was stopped." : "Reading can download gigabytes. To wait for Wi-Fi, turn on <b>Read flow logs only on Wi-Fi</b> in Settings, Data use."}</p>` + h;
     $("batch").innerHTML = h;
     const idle = !b || ["done", "stopped"].includes(b.status);
     if (idle && (b ? b.id : 0) !== estFor) { estFor = b ? b.id : 0; loadEstimate(); }  // once, and again after each read
@@ -1576,7 +1580,15 @@ section.nodata .card:not(.empty-state) { display: none; }
     const finished = [...liveJobs].some((id) => !live.has(id));  // a read moved on: groups or traffic changed
     liveJobs = live;
     if (finished && Date.now() - lastLoad > 10000) { lastLoad = Date.now(); await loadState(); } else drawChosen();
+    drawStopAll();
   }
+  function drawStopAll() {  // shown while anything reads or is priced
+    const busy = (S.jobs || []).some((j) => [...LIVE, "confirm"].includes(j.status)) || ["pricing", "running", "confirm"].includes(S.batch?.status);
+    $("stopAll").hidden = !busy;
+    if (!busy) $("stopAllHelp").hidden = true;
+  }
+  $("stopAllBtn").addEventListener("click", (e) => act(e.target, async () => { await api("/api/stop_all", {}); await pollJobs(); }));
+  $("stopAllWhy").addEventListener("click", (e) => { const h = $("stopAllHelp"); h.hidden = !h.hidden; e.target.setAttribute("aria-expanded", String(!h.hidden)); });
   for (const b of document.querySelectorAll("[data-method]")) b.addEventListener("click", () => setMethod(b.dataset.method));
   for (const b of document.querySelectorAll("[data-by]")) b.addEventListener("click", () => setBy(b.dataset.by));
   $("ssoPortal").addEventListener("change", () => { const p = (SSO.portals || [])[+$("ssoPortal").value]; if (p) $("ssoHint").textContent = `Not signed in · region ${p.region}`; $("ssoAdd").hidden = true; });
@@ -2244,6 +2256,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     const U = SET.data_use, N = U.network || {};
     $("stWifi").checked = !!U.wifi_only;
     $("stKeep").checked = !!U.keep_prices;
+    $("stResume").checked = !!U.resume_after_restart;
     $("stNetNow").innerHTML = `Now: <span class="pill" style="--p:${N.metered ? "var(--warn)" : N.metered === false ? "var(--good)" : "var(--muted)"}">${N.metered ? "phone hotspot" : N.metered === false ? "Wi-Fi or wired" : "not known"}</span> <span class="muted">${N.metered === false || N.why === "a phone hotspot" ? "" : esc(N.why || "")}${N.interface ? ` on ${esc(N.interface)}` : ""}</span>${N.metered && U.wifi_only ? " · <b>reads are waiting for Wi-Fi</b>" : ""}`;
     const D = SET.database;
     $("stDbBody").innerHTML = `<p style="margin:0"><span class="pill" style="--p:${D.ok ? "var(--good)" : "var(--bad)"}">${D.ok ? "connected" : "not answering"}</span> <code>${esc(D.dsn || "not set up")}</code></p>
@@ -2263,6 +2276,7 @@ section.nodata .card:not(.empty-state) { display: none; }
   $("stTwo").addEventListener("change", (e) => act(e.target, async () => { await api("/api/approvals", {on: e.target.checked}); await loadState(); }));
   $("stWifi").addEventListener("change", (e) => act(e.target, async () => { await api("/api/settings", {wifi_only: e.target.checked}); await loadSettings(); await loadState(); }));
   $("stKeep").addEventListener("change", (e) => act(e.target, async () => { await api("/api/settings", {keep_prices: e.target.checked}); await loadSettings(); }));
+  $("stResume").addEventListener("change", (e) => act(e.target, async () => { await api("/api/settings", {resume_after_restart: e.target.checked}); await loadSettings(); }));
   // ---- flow logs in S3 (Athena)
   toggleHelp("stS3Why", "stS3Help");
   const s3Fields = {on: "s3On", bucket: "s3Bucket", prefix: "s3Prefix", layout: "s3Layout", hourly: "s3Hourly", account: "s3Acct", region: "s3Region", database: "s3Db", table: "s3Table", workgroup: "s3Wg", output: "s3Out"};

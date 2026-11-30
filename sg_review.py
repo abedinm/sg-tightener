@@ -4041,9 +4041,12 @@ def plan_tail(doc: dict, regions: Sequence[str], now: float) -> list[tuple]:
     return tasks
 
 
-def run_read(sess, doc: dict, tasks: list[tuple], days: int, now: float, cancelled=lambda: False, progress=None) -> dict:
+def run_read(sess, doc: dict, tasks: list[tuple], days: int, now: float, cancelled=lambda: False, progress=None,
+             keep_rows: bool = True) -> dict:
     """Read the slices into ``doc`` (saved every dozen slices and at the end). A task with a sixth element
-    True is a tail slice: its chunks are marked so the hourly read replaces them."""
+    True is a tail slice: its chunks are marked so the hourly read replaces them. ``keep_rows=False`` drops each
+    slice's flow-log rows from ``doc`` once saved (save never writes a saved slice again): a read process then
+    holds a dozen slices' rows, not a week of a busy account's (8 of those filled 29 GB of memory and swap)."""
     lock = threading.Lock()
     clients: dict = {}
     state = {"done": 0, "bytes": 0, "secs": 0, "queries": 0}
@@ -4096,6 +4099,8 @@ def run_read(sess, doc: dict, tasks: list[tuple], days: int, now: float, cancell
             done = state["done"]
             if done % 12 == 0:
                 save(doc)
+                if not keep_rows:
+                    _shed_rows(doc)
             if progress:
                 progress(done, len(tasks), state["bytes"], state["secs"])
         print(f"\r  {done} of {len(tasks)} slices · {_gb(state['bytes'])} scanned, "
@@ -4109,6 +4114,14 @@ def run_read(sess, doc: dict, tasks: list[tuple], days: int, now: float, cancell
         doc["reads"].append({"at": now, "days": days, "bytes": state["bytes"], "slices": state["done"]})
         save(doc)
     return state
+
+
+def _shed_rows(doc: dict) -> None:
+    """Drop the flow-log rows of the slices already saved (they have a row id, "k"): they stay in the database."""
+    for c in doc["chunks"]:
+        if c.get("k") is not None:
+            for key in ("rows", "pub", "rst"):
+                c.pop(key, None)
 
 
 def _gb(n: float) -> str:

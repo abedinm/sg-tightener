@@ -650,6 +650,7 @@ def test_a_read_survives_a_console_restart(console, monkeypatch):
     monkeypatch.setattr(sg_console.Console, "_run", run)
     monkeypatch.setattr(sg_console.Console, "warm_reports", lambda self: None)
     monkeypatch.setattr(sg_console, "_keep_awake", lambda: None)
+    _resume_on(after)
     (resumed,) = after.resume_reads()
     for _ in range(100):
         if ran:
@@ -680,6 +681,7 @@ def test_an_unconfirmed_read_is_priced_again_after_a_restart_but_never_read_with
     monkeypatch.setattr(sg_console.Console, "_run", lambda self, job, x, first=(0, 0): ran.append(1))
     monkeypatch.setattr(sg_console.Console, "warm_reports", lambda self: None)
     monkeypatch.setattr(sg_console, "_keep_awake", lambda: None)
+    _resume_on(after)
     (job,) = after.resume_reads()
     for _ in range(40):
         if job["status"] == "confirm":
@@ -829,3 +831,33 @@ def test_the_console_page_script_parses():
           "for (const m of h.matchAll(/<script[^>]*>([\\s\\S]*?)<\\/script>/g)) new Function(m[1]);")
     r = subprocess.run([node, "-e", js, str(page)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-800:]
+
+
+def _resume_on(c):
+    st = c.store()
+    try:
+        with st:
+            st.meta_set("resume_after_restart", True)
+    finally:
+        st.close()
+
+
+def test_a_restart_carries_on_no_read_unless_asked_to(console, monkeypatch):
+    c = sg_console.Console(str(console["db"]), targets=console["targets"])
+    monkeypatch.setattr(sg_console.Console, "_prepare", lambda self, job: None)
+    c.read_start({"account": ACCOUNT, "days": 7, "regions": "all"})
+    after = sg_console.Console(str(console["db"]), targets=console["targets"])  # the restart (or the Mac's)
+    assert after.resume_reads() == [], "a read carried on after the Mac restarted filled its memory again"
+    assert after.resume_batch() is None and after.batch is None
+
+
+def test_stop_everything_stops_every_read_and_holds_the_schedule(console, monkeypatch):
+    c = sg_console.Console(str(console["db"]), targets=console["targets"])
+    monkeypatch.setattr(sg_console.Console, "_prepare", lambda self, job: None)
+    job = c.read_start({"account": ACCOUNT, "days": 7, "regions": "all"})
+    stop = threading.Event()
+    c.jobs[job["id"]]["status"] = "running"
+    c._job_extra[job["id"]] = {"sess": None, "tasks": [1], "now": 0, "stop": stop}
+    got = c.stop_all({})
+    assert got["stopped"] == 1 and stop.is_set()
+    assert c.schedule_tick(time.time()) == "", "the scheduled read does not start on its own after Stop everything"

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A read of many accounts can no longer take over the Mac** (it filled 29 GB of memory and swap and the Mac had to be restarted):
+  - each read process drops the rows it has saved, so it holds a dozen slices' rows, not a week of an account's;
+  - at most 2 accounts are read at once on a 32 GB Mac (was 8), and a second one starts only while macOS reports memory to spare; pricing works 6 accounts at a time (was 24);
+  - a restart (the console's or the Mac's) no longer carries on a read by itself: press Read all to carry on (hours read are not read again), or turn on **Carry on reads after a restart** in Settings, Data use.
+- **Stop everything** button at the top of every tab while anything is read or priced: stops every read and its processes, keeps what was read, and holds the scheduled read for 12 hours.
+- **Read flow logs only on Wi-Fi is on by default**, and moving to a phone hotspot now stops a read already running. The Data use help no longer says a read is a few MB an account: it downloads every query's results and can be gigabytes.
 - **Reads use a fraction of the memory**: a read process, and pricing a read, no longer load the flow-log rows the account already has saved (a read only adds slices, and saved slices are never written again). Each held most of a gigabyte, up to 20 GB across the console, and pushed the Mac into swap; pricing loaded them inside the console, which took 25 s to answer while it did.
 - **Kafka replies are no longer internal scans**: an Amazon MSK broker (found by its interface's description, in any account read) refused only on clients' high ports gets a low **Kafka replies** verdict and loses the *scanning* mark. New reads also count traffic from a Kafka port (9092 to 9098) without SYN as replies.
 - **PrivateLink endpoint** pill on refused traffic whose destination is a PrivateLink (VPC) endpoint, in the refused table and on IPs of Interest: a different risk from reaching a host.
