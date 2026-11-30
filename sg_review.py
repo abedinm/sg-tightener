@@ -329,7 +329,10 @@ def reply_port(fields: list[str]) -> str | None:
     if "srcport" not in fields:
         return None
     hi = "least(1, floor(f_dstport / 1024))"
-    lower = "(f_srcport < f_dstport)"
+    # from a Kafka broker's port (9092 to 9098) to a client's: the broker answering, though its port is the higher
+    mid, half = (KAFKA_PORTS[0] + KAFKA_PORTS[1]) // 2, (KAFKA_PORTS[1] - KAFKA_PORTS[0]) // 2
+    kafka = f"greatest(0, least(1, {half + 1} - abs(f_srcport - {mid})))"
+    lower = f"greatest((f_srcport < f_dstport), {kafka})"
     if "tcp_flags" in fields:
         reply = f"greatest(floor(f_tcp_flags / 16) % 2, (1 - floor(f_tcp_flags / 2) % 2) * {lower})"
     else:
@@ -955,8 +958,19 @@ def save(doc: dict) -> None:
 # ------------------------------------------------------------------------------------------- every account's VPCs
 # Each account read is remembered with its VPC ranges (vpcs.json beside the reads), so a source in another of
 # your accounts is named by that account and VPC in every review, without listing it in --internal.
+KAFKA_PORTS = (9092, 9098)  # Kafka and Amazon MSK brokers listen on 9092 to 9098 (plaintext, TLS, SASL, IAM)
+MSK_DESC = "Amazon MSK network interface"
+
+
+def kafka_ips(snapshots) -> list[str]:
+    """The addresses of the Amazon MSK broker interfaces in these region snapshots."""
+    return sorted({ip for snap in snapshots for e in (snap.get("enis") or {}).values()
+                   if MSK_DESC in (e.get("desc") or "") for ip in e.get("ips") or []})  # fmt: skip
+
+
 def _vpcs_of(doc: dict) -> dict:
     return {"name": doc.get("name", ""),
+            "kafka": kafka_ips((x.get("snapshot") or {}) for x in doc["regions"].values()),
             "vpcs": [[region, v["id"], v.get("name") or "", v.get("cidrs") or [], v.get("cidrs6") or []]
                      for region, x in sorted(doc["regions"].items())
                      for v in (x.get("snapshot") or {}).get("vpcs") or []]}  # fmt: skip
@@ -1975,6 +1989,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     # ---- verdicts: why each source was refused, and which let-in sources look wrong
     ctx = _Ctx(lab, enis, groups, snaps, ev_by_group, accepted_rows, rej, end)
     ctx.act, ctx.start = act, start
+    ctx.kafka = set(kafka_ips(snaps.values() if isinstance(snaps, dict) else snaps))
+    for acc in siblings(doc):
+        ctx.kafka.update(acc.get("kafka") or [])
     read_since = min(region_first.values(), default=end)
     history_days = (end - read_since) / DAY
 
@@ -2031,8 +2048,8 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         # port-and-address pairs tried: each port on each of our addresses is one try (at least the distinct ports
         # or addresses where the read only counted them)
         row["probes"] = max(len({k[1:] for k in r["targets"]}), row["ports"], row["dsts"])
-        row["sweep"] = _sweeps(r, enis)
         row["verdict"] = verdicts[src]
+        row["sweep"] = _sweeps(r, enis) and row["verdict"].get("key") != "kafka-replies"
         refused.append(row)
     suggestions = _suggest(rej, enis, groups, snaps, lab)
 
@@ -2516,6 +2533,16 @@ def refused_verdict(ctx, src: str, r: dict) -> dict:
     periods, flows = len(r["bins"]), r["flows"]
     since = f"{_day(r['first'])}" + (f" to {_day(r['last'])}" if r["last"] - r["first"] > DAY else "")
     retries = f"{flows:,} flows in {periods} period{'s' if periods != 1 else ''}, {since}"
+    if src in getattr(ctx, "kafka", ()) and all(int(t[2] or 0) >= 1024 for t in r["targets"]):
+        ends = sorted({(ctx.enis.get(t[0]) or {}).get("kind", "") for t in r["targets"]} - {""})
+        pl = " Some go to PrivateLink (VPC) endpoints." if "vpc endpoint" in ends else ""
+        return {"key": "kafka-replies", "sev": "low", "label": "Kafka replies",
+                "title": "A Kafka (MSK) broker's replies, refused",
+                "reason": f"{src} is an Amazon MSK broker. Every refused port is a client's high port "
+                          f"({_n_ports(r)} of them, {retries}): the broker answering connections its clients opened, "
+                          f"arriving after the connection was closed or by another route. Not a scan.{pl}",
+                "action": "None, unless clients report Kafka timeouts: then check that replies return by the path "
+                          "the connection took (routes, NAT, a load balancer's idle timeout).", "wanted": False}  # fmt: skip
     if _sweeps(r, ctx.enis):
         if cat in ("internal", "datacentre"):
             return {"key": "internal-scan", "sev": "critical", "label": "Internal scan",
@@ -4777,6 +4804,8 @@ def refused_rows(account: str, name: str, rep: dict, limit: int = ORG_REFUSED) -
                     "v6": bool(r.get("v6")), "internal": r.get("cat") in ("internal", "datacentre"),
                     "scan": bool(r.get("sweep")), "threat": r.get("group") == "threat",
                     "tor": r.get("group") == "anon",
+                    "privatelink": any(x.get("kind") == "vpc endpoint" for x in r.get("targets") or []),
+                    "kafka": v.get("key") == "kafka-replies",
                     # everything the Fix dialog shows: who the source is, every place it tried, and why it was refused
                     "provider": r.get("provider", ""), "what": r.get("what", ""), "range": r.get("range", ""),
                     "service": r.get("service", ""), "src_vpc": r.get("vpc", ""), "by": t.get("by", ""),

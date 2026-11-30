@@ -349,3 +349,34 @@ def test_one_port_on_one_services_interfaces_is_a_client_not_a_scan():
     endpoints = {f"eni-e{i}": {"groups": [f"sg-e{i % 2}"], "kind": "vpc endpoint"} for i in range(8)}
     to_endpoints = {"targets": {(f"eni-e{i}", "6", 6380, f"10.0.2.{i}"): 5 for i in range(8)}}
     assert not sg_review._sweeps(to_endpoints, endpoints), "two endpoints' groups, one port: still one service's client"
+
+
+def _kafka_ctx(kind="vpc endpoint"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(lab=lambda s: {"cat": "internal", "name": s}, enis={"eni-1": {"kind": kind}},
+                           kafka={"10.235.3.241"})  # fmt: skip
+
+
+def _refused(ports):
+    return {"targets": {("eni-1", "6", p, "100.64.1.144"): 3 for p in ports}, "bins": {1}, "flows": 3 * len(ports),
+            "first": 0, "last": 3600}  # fmt: skip
+
+
+def test_an_msk_brokers_replies_on_high_ports_are_low_not_a_scan():
+    v = sg_review.refused_verdict(_kafka_ctx(), "10.235.3.241", _refused(range(5000, 5300)))
+    assert v["key"] == "kafka-replies" and v["sev"] == "low"
+    assert "PrivateLink" in v["reason"] and "Not a scan" in v["reason"]
+    v = sg_review.refused_verdict(_kafka_ctx("EC2 instance"), "10.235.3.241", _refused(range(5000, 5300)))
+    assert v["key"] == "kafka-replies" and "PrivateLink" not in v["reason"]
+
+
+def test_an_msk_broker_tried_on_a_low_port_is_still_a_scan():
+    v = sg_review.refused_verdict(_kafka_ctx(), "10.235.3.241", _refused([22, *range(5000, 5300)]))
+    assert v["key"] == "internal-scan"
+
+
+def test_msk_broker_addresses_come_from_their_interface_description():
+    snap = {"enis": {"eni-a": {"desc": "DO NOT DELETE - Amazon MSK network interface for cluster x", "ips": ["10.0.0.5"]},
+                     "eni-b": {"desc": "ELB app/x", "ips": ["10.0.0.6"]}}}  # fmt: skip
+    assert sg_review.kafka_ips([snap]) == ["10.0.0.5"]

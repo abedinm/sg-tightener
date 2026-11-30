@@ -48,7 +48,8 @@ def test_queries_filter_inbound_and_keep_refused_internet_sources_apart():
     fmt = "${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} ${packets} ${bytes} ${start} ${end} ${action} ${log-status} ${flow-direction}"
     q = sg_flows.detail_query(fmt, ["10.0.0.0/16"])
     assert 'f_flow_direction = "ingress"' in q and "limit 10000" in q
-    assert "least(f_dstport + least(1, floor(f_dstport / 1024)) * (f_srcport < f_dstport) * (32768 - f_dstport), 32768)" in q
+    assert ("least(f_dstport + least(1, floor(f_dstport / 1024)) * greatest((f_srcport < f_dstport), "
+            "greatest(0, least(1, 4 - abs(f_srcport - 9095)))) * (32768 - f_dstport), 32768)") in q
     assert "least(f_dstport, 32768)" in sg_flows.detail_query(fmt, [], fold="high")
     assert "least(f_dstport, 32768)" in sg_flows.detail_query(fmt.replace(" ${srcport}", ""), [])
     assert "f_action" not in q.split("|")[1], "refused internet connections are in the same scan"
@@ -988,13 +989,15 @@ def test_replies_are_folded_in_the_query_with_tcp_flags():
 
     def value(srcport, dstport, flags):  # the expression, evaluated as Logs Insights would
         expr = port.replace("f_srcport", str(srcport)).replace("f_dstport", str(dstport)).replace("f_tcp_flags", str(flags))
-        return int(eval(expr, {"least": min, "greatest": max, "floor": lambda x: int(x // 1)}))  # noqa: S307
+        return int(eval(expr, {"least": min, "greatest": max, "abs": abs, "floor": lambda x: int(x // 1)}))  # noqa: S307
 
     assert value(32163, 26085, 19) == 32768, "a NodePort's SYN-ACK to a client's random port is a reply"
     assert value(32163, 9247, 0) == 9247 and value(32163, 40000, 0) == 32768
     assert value(40000, 9092, 3) == 9092 and value(1500, 9092, 2) == 9092, "a SYN to a service port is kept"
     assert value(443, 123, 0) == 123 and value(55000, 443, 0) == 443, "ports under 1024 are never folded"
     assert value(40000, 50000, 2) == 32768, "from EPHEMERAL up is folded as before"
+    assert value(9092, 7942, 0) == 32768 and value(9098, 1054, 1) == 32768, "a Kafka broker answering a client"
+    assert value(9092, 7942, 2) == 7942 and value(9099, 7942, 0) == 7942, "a SYN, or not a Kafka port: kept"
 
 
 def test_reads_saved_before_replies_were_folded_are_folded_once():
