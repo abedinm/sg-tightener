@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **The console stays responsive while many accounts are read**: each account's flow-log read runs in a process of its own. Read inside the console, 24 accounts' query results held its single interpreter lock and a page took a minute or never loaded; reads also use more than one core now. A restart stops the read processes, and the next start carries on.
+- **The console stays responsive while many accounts are read**: each account's flow-log read runs in a process of its own.  At most 8 read at once (fewer on a small Mac): 24 at once filled the memory and swap, and the database stalled. Read inside the console, 24 accounts' query results held its single interpreter lock and a page took a minute or never loaded; reads also use more than one core now. A restart stops the read processes, and the next start carries on.
 
 ## 5.61.0 - 2026-11-30
 

@@ -78,6 +78,10 @@ def _report_procs() -> int:
 
 REPORT_PROCS = int(os.environ.get("SG_REPORT_PROCS") or _report_procs())
 READ_PROCS = os.environ.get("SG_READ_PROCS", "1") != "0"  # each account's flow-log read in its own process
+# read processes at once: each holds its account's whole read (up to a few GB), and 24 at once pushed the Mac into
+# 13 GB of swap, so the database's VM stalled and every page waited on it. The other accounts queue for a turn.
+READ_PROC_MAX = int(os.environ.get("SG_READ_PROC_MAX") or max(2, min(8, (os.cpu_count() or 4) - 2, _mem_bytes() // (4 << 30))))
+READ_PROC_GATE = threading.BoundedSemaphore(READ_PROC_MAX)
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
 # A report kind whose rows changed shape since REPORT_CACHE_VERSION: only that kind is rebuilt (a single global bump
 # rebuilt every report of every account at once). 9: own interfaces carry launch time, image and VPC.
@@ -3719,7 +3723,21 @@ def read_slices(account: str, name: str, sess, tasks: list, days: int, now: floa
             return sg_review.run_read(sess, doc, tasks, days, now, stop.is_set, progress)
         finally:
             del doc
+
+    while not READ_PROC_GATE.acquire(timeout=1):  # a turn: as many reads at once as the memory holds
+        if stop.is_set():
+            return {"done": 0, "bytes": 0, "secs": 0}
+    try:
+        return _read_in_process(account, name, sess, creds, tasks, days, now, stop, progress)
+    finally:
+        READ_PROC_GATE.release()
+
+
+def _read_in_process(account, name, sess, creds, tasks, days, now, stop, progress) -> dict:
     import multiprocessing
+    import queue
+
+    import sg_ipintel
 
     ctx = multiprocessing.get_context("spawn")
     cancel, out = ctx.Event(), ctx.Queue()
