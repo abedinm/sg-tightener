@@ -914,6 +914,9 @@ LAG = 900  # flow logs reach CloudWatch up to ~10 minutes late: the newest quart
 TAIL_LAG = 300  # watch also reads from the last full hour up to five minutes ago ("tail" slices), to alert in minutes
 WORKERS = 8  # slices of one account read at once: well inside the Logs Insights concurrent-query quota
 REGION_WORKERS = 8  # regions read at once in one account: each region has its own API limits
+# regions worked on at once in the whole process: pricing six accounts at a time ran 6 x 8 = 48 threads parsing
+# EC2's answers in the console's process (and 48 database connections), and its pages stalled
+REGION_GATE = threading.BoundedSemaphore(int(os.environ.get("SG_REGION_THREADS") or 10))
 EVIDENCE_DAYS = 0  # fewer days of flow logs than this and no rule is called unused or ready to tighten. Owner's
 # decision (2026-11-24): act on whatever was read; what runs less often than the read (monthly jobs, DR tests)
 # shows on Rejected traffic, where Fix… lets it in again. It was 30.
@@ -3995,10 +3998,15 @@ def each_region(fn, regions: Sequence[str], workers: int = REGION_WORKERS) -> li
     """``fn(region)`` for every region, up to ``workers`` at once (each region has its own API limits);
     the results in the regions' order."""
     regions = list(regions)
+
+    def gated(r):
+        with REGION_GATE:
+            return fn(r)
+
     if len(regions) <= 1 or workers <= 1:
-        return [fn(r) for r in regions]
+        return [gated(r) for r in regions]
     with ThreadPoolExecutor(max_workers=min(workers, len(regions))) as pool:
-        return list(pool.map(fn, regions))
+        return list(pool.map(gated, regions))
 
 
 def plan_read(sess, doc: dict, regions: Sequence[str], days: int, now: float, say=LOG.info) -> list[tuple]:
