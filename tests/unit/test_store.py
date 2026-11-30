@@ -139,3 +139,26 @@ def test_a_legacy_read_file_loads_into_the_database():
     sg_store.review_save(json.loads(gzip.decompress(blob)))
     got = sg_review.load(ACCT)
     assert len(got["chunks"]) == 1 and got["name"] == "acct"
+
+
+def test_a_load_without_rows_reads_each_slices_light_copy_and_old_slices_get_one():
+    import time as _t
+
+    import sg_review
+    import sg_store
+
+    acct = "111122228888"
+    doc = sg_review.new_doc(acct, "t")
+    now = int(_t.time()) // 3600 * 3600
+    doc["chunks"].append({"r": "eu-west-1", "s": now - 3600, "e": now, "st": "ok", "b": 5, "pc": False,
+                          "rows": [["10.0.0.1", "10.0.0.2", "eni-1", 6, 443, "ACCEPT", 3]], "pub": [], "rst": []})
+    sg_review.save(doc)
+    d = sg_store.db()
+    assert d.execute("SELECT meta FROM review_slices WHERE account = ?", (acct,)).fetchone()[0] == {
+        "r": "eu-west-1", "s": now - 3600, "e": now, "st": "ok", "b": 5, "pc": False}
+    with d.transaction():
+        d.execute("UPDATE review_slices SET meta = NULL WHERE account = ?", (acct,))  # saved before meta existed
+    assert sg_review.load(acct, rows=False)["chunks"][0]["st"] == "ok", "still read, from the whole slice"
+    assert sg_store.backfill_slice_meta(pause=0) >= 1
+    got = sg_review.load(acct, rows=False)["chunks"][0]
+    assert "rows" not in got and got["b"] == 5

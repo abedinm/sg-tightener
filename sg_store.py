@@ -175,6 +175,8 @@ CREATE TABLE IF NOT EXISTS review_slices (
   region TEXT NOT NULL, s BIGINT NOT NULL, e BIGINT NOT NULL, data JSONB NOT NULL);
 CREATE INDEX IF NOT EXISTS review_slices_account ON review_slices (account, region, s);
 CREATE INDEX IF NOT EXISTS review_slices_end ON review_slices (e);
+-- each slice without its flow-log rows: a load that needs no traffic reads this, not the whole slice
+ALTER TABLE review_slices ADD COLUMN IF NOT EXISTS meta JSONB;
 CREATE TABLE IF NOT EXISTS review_reads (
   id BIGSERIAL PRIMARY KEY, account TEXT NOT NULL REFERENCES review_accounts ON DELETE CASCADE,
   at DOUBLE PRECISION NOT NULL, data JSONB NOT NULL);
@@ -453,7 +455,9 @@ def review_load(account: str, schema: str | None = None, doc_schema: int = 1, ro
             return None
         regions = dict(d.execute("SELECT region, data FROM review_regions WHERE account = ?", (account,)))
         chunks = []
-        cols = "data" if rows else "data - 'rows' - 'pub' - 'rst'"
+        # without rows: the slice's own small copy (meta), or for a slice saved before it had one, the whole slice
+        # unpacked and its rows dropped (2.3 s for a large account, where meta takes milliseconds)
+        cols = "data" if rows else "COALESCE(meta, data - 'rows' - 'pub' - 'rst')"
         sql = f"SELECT id, {cols} FROM review_slices WHERE account = ? AND e >= ? ORDER BY id"
         for k, data in _stream(d, sql, (account, cutoff)) if rows else d.execute(sql, (account, cutoff)):
             data["k"] = k
@@ -502,25 +506,46 @@ def review_save(doc: dict, schema: str | None = None) -> None:
         if gone:
             d.execute("DELETE FROM review_regions WHERE account = ? AND region = ANY(?)", (account, gone))
         _sync_rows(d, "review_slices", account, doc["chunks"],
-                   lambda c: (c.get("r") or "", int(c.get("s") or 0), int(c.get("e") or 0)), "region, s, e")
+                   lambda c: (c.get("r") or "", int(c.get("s") or 0), int(c.get("e") or 0)), "region, s, e", meta=True)
         _sync_rows(d, "review_reads", account, doc["reads"], lambda r: (float(r.get("at") or 0),), "at")
         d.execute("DELETE FROM review_slices WHERE account = ? AND e < ?", (account, cutoff))
         d.execute("DELETE FROM review_reads WHERE account = ? AND at < ?", (account, cutoff))
 
 
-def _sync_rows(d: Db, table: str, account: str, items: list[dict], cols, names: str) -> None:
+SLICE_ROWS = ("rows", "pub", "rst")  # a slice's flow-log rows: everything else is its meta
+
+
+def backfill_slice_meta(schema: str | None = None, batch: int = 200, pause: float = 0.5, stop=None) -> int:
+    """Give every slice saved before slices kept their meta one, a batch at a time (short transactions, a pause
+    between them), so the database is never busy for long. Returns how many were filled."""
+    d = db(schema)
+    done = 0
+    while not (stop and stop.is_set()):
+        with d.transaction():
+            n = d.execute("UPDATE review_slices SET meta = data - 'rows' - 'pub' - 'rst' WHERE id IN "
+                          "(SELECT id FROM review_slices WHERE meta IS NULL LIMIT ?)", (batch,)).rowcount  # fmt: skip
+        done += n
+        if n < batch:
+            break
+        time.sleep(pause)
+    return done
+
+
+def _sync_rows(d: Db, table: str, account: str, items: list[dict], cols, names: str, meta: bool = False) -> None:
     have = {r[0] for r in d.execute(f"SELECT id FROM {table} WHERE account = ?", (account,))}  # noqa: S608
     keep = {it["k"] for it in items if it.get("k") in have}
     gone = sorted(have - keep)
     if gone:
         d.execute(f"DELETE FROM {table} WHERE id = ANY(?)", (gone,))  # noqa: S608
     marks = ", ".join("?" for _ in names.split(","))
-    sql = translate(f"INSERT INTO {table} (account, {names}, data) VALUES (?, {marks}, ?) RETURNING id", False)  # noqa: S608
+    extra = (", meta", ", ?") if meta else ("", "")
+    sql = translate(f"INSERT INTO {table} (account, {names}, data{extra[0]}) VALUES (?, {marks}, ?{extra[1]}) RETURNING id", False)  # noqa: S608
     for it in items:
         if it.get("k") in keep:
             continue
         body = {k: v for k, v in it.items() if k != "k"}
-        it["k"] = d.conn.execute(sql, (account, *cols(it), _jsonb(body))).fetchone()[0]
+        more = (_jsonb({k: v for k, v in body.items() if k not in SLICE_ROWS}),) if meta else ()
+        it["k"] = d.conn.execute(sql, (account, *cols(it), _jsonb(body), *more)).fetchone()[0]
 
 
 def review_forget(account: str, schema: str | None = None) -> bool:

@@ -4269,11 +4269,24 @@ def _recommend(info, flags, by, broke, waiting, asset, proto, port, eni) -> dict
 
 
 
+def _backfill_meta() -> None:
+    """Once: a light copy of every slice saved before slices kept one, a little at a time (sg_store)."""
+    import sg_store
+
+    try:
+        n = sg_store.backfill_slice_meta()
+        if n:
+            LOG.info("gave %d saved slice(s) a light copy: loads without flow-log rows no longer unpack them", n)
+    except Exception as exc:  # noqa: BLE001 - those loads stay slower, nothing else changes
+        LOG.warning("slice light copies not made: %s", exc)
+
+
 def serve(console: Console, port: int = 8765, token: str | None = None) -> tuple[ThreadingHTTPServer, str]:
     token = token or secrets.token_urlsafe(24)
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(console, token, port))
     if os.environ.get("SG_NO_WARM") != "1":
         threading.Thread(target=console.warm, daemon=True, name="warm-reports").start()
+        threading.Thread(target=_backfill_meta, daemon=True, name="slice-meta").start()
     console.load_saved_procs()
     if os.environ.get("SG_NO_SCHEDULE") != "1" and os.environ.get("SG_NO_WARM") != "1":
         threading.Thread(target=console.resume_batch, daemon=True, name="resume-read").start()
