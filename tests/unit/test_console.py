@@ -875,3 +875,16 @@ def test_warming_loads_each_account_once_for_every_view(tmp_path, monkeypatch):
     loads.clear()
     c._warm_round({}, views=(("estimate", "all"), ("flow", "all"), ("seen", "all")))
     assert loads == [], "rows kept until the account's read changes"
+
+
+def test_a_polled_report_is_made_again_only_when_what_it_shows_moved(tmp_path, monkeypatch):
+    monkeypatch.setattr(sg_review, "stamps", lambda: {"1": 100.0})
+    c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets("x"))
+    made = []
+    make = lambda: made.append(1) or {"rows": len(made)}  # noqa: E731
+    a, tag = c.report_answer("/api/refused", "24h", make)
+    b, tag2 = c.report_answer("/api/refused", "24h", make)
+    assert a == b and tag == tag2 and len(made) == 1, "the last answer, not made again"
+    c._report_gen += 1  # rows written
+    c.report_answer("/api/refused", "24h", make)
+    assert len(made) == 2

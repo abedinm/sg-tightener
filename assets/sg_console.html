@@ -1110,6 +1110,15 @@ section.nodata .card:not(.empty-state) { display: none; }
 <script nonce="{{NONCE}}">
 (() => {
   "use strict";
+  // a poll's next look, held while this tab is in the background and taken when it is shown again: a tab left
+  // open behind others asked the console for megabytes every few seconds for nothing
+  function later(fn, ms) {
+    return setTimeout(function run() {
+      if (!document.hidden) return fn();
+      const on = () => { if (!document.hidden) { document.removeEventListener("visibilitychange", on); fn(); } };
+      document.addEventListener("visibilitychange", on);
+    }, ms);
+  }
   const TOKEN = "{{TOKEN}}";
   const $ = (id) => document.getElementById(id);
   const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
@@ -1570,7 +1579,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     for (const b of document.querySelectorAll("[data-stop]")) b.addEventListener("click", () => act(b, async () => { await api("/api/read/stop", {id: +b.dataset.stop}); await pollJobs(); }));
     const live = (S.jobs || []).filter((j) => LIVE.includes(j.status));
     for (const j of live) liveJobs.add(j.id);
-    if ((live.length || (S.batch && ["pricing", "running"].includes(S.batch.status))) && !jobTimer) jobTimer = setTimeout(pollJobs, 1500);
+    if ((live.length || (S.batch && ["pricing", "running"].includes(S.batch.status))) && !jobTimer) jobTimer = later(pollJobs, 1500);
   }
   let liveJobs = new Set(), lastLoad = 0;
   async function pollJobs() {
@@ -1700,7 +1709,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     if (!refusedData) refusedData = await api("/api/refused?range=24h", undefined, true).catch(() => null);
     if (!AV.pick) $("aBody").innerHTML = (M.building ? `<p class="muted small">${M.building} account(s) still being worked out: the figures fill in as they finish.</p>` : "") + A_EMPTY;
     // still being worked out: fetch again in the background, keeping what is shown (and searchable) meanwhile
-    if (M.building) setTimeout(async () => { if ($("tab-accounts").hidden) return; try { const N = await api("/api/macro?range=1m", undefined, true); M = N; drawAList(); loadAccounts(true); } catch (e) { /* tried again later */ } }, 6000);
+    if (M.building) later(async () => { if ($("tab-accounts").hidden) return; try { const N = await api("/api/macro?range=1m", undefined, true); M = N; drawAList(); loadAccounts(true); } catch (e) { /* tried again later */ } }, 6000);
     drawAList();
     if (AV.pick) drawAccountView();
   }
@@ -2114,7 +2123,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     else note.innerHTML = `${other}${loading(`Reading: ${b.read || 0} of ${b.to_read} account(s) done${b.eta ? `, about ${Math.ceil(b.eta / 60)} min left` : ""}`)} ${stop}`;
     $("avGo")?.addEventListener("click", (e) => act(e.target, async () => { await api("/api/read/all/confirm", {}); drawAvRead(); }));
     $("avStop")?.addEventListener("click", (e) => act(e.target, async () => { await api("/api/read/all/stop", {}); drawAvRead(); }));
-    avPoll = setTimeout(drawAvRead, 3000);
+    avPoll = later(drawAvRead, 3000);
   }
   $("aPdf").addEventListener("click", () => {
     const day = new Date().toISOString().slice(0, 10), what = AV.pick?.k === "owner" ? `owner ${AV.pick.v}` : (() => { const x = (M?.accounts || []).find((y) => y.account === AV.pick?.v); return x ? `${x.name || ""} ${x.account}`.trim() : "account"; })();
@@ -2227,7 +2236,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     if (C) h += `<h4 style="margin:12px 0 4px">Database container (Docker on this Mac)</h4><div class="facts">${f("CPU", esc(C.CPUPerc), "of one core")}${f("Memory", esc(C.MemPerc), esc(C.MemUsage))}${f("Disk read / written", esc(C.BlockIO), "since it started")}${f("Network in / out", esc(C.NetIO), "since it started")}${f("Processes", esc(C.PIDs))}</div>`;
     if (K) h += `<h4 style="margin:12px 0 4px">Console</h4><div class="facts">${f("Memory", bSize(K.rss), `of ${bSize(K.memory)} on this computer`)}${f("CPU", K.cpu == null ? "—" : `${K.cpu.toFixed(1)}%`, "of one core, averaged")}${f("Threads", K.threads)}${f("Computer load", K.load ? K.load.map((x) => x.toFixed(1)).join(" · ") : "—", `1, 5 and 15 min · ${K.cores} cores`, K.load && K.load[0] > K.cores ? "var(--warn)" : "")}</div>`;
     $("stMxBody").innerHTML = h + `<p class="muted small" style="margin:8px 0 0">Read ${esc(new Date(X.at * 1000).toLocaleTimeString())}</p>`;
-    mxPoll = setTimeout(loadMetrics, 15000);
+    mxPoll = later(loadMetrics, 15000);
   }
   $("stMxGo").addEventListener("click", (e) => act(e.target, loadMetrics));
   toggleHelp("stMxWhy", "stMxHelp");
@@ -2762,7 +2771,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     $("xrGo").title = j && j.status === "confirm" ? "Nothing is read until you press Read for … below (or Cancel to start again)" : "";
     if (!j && ["starting", "queued", "running"].includes(rrSeen[a]) && (rrLost[a] = (rrLost[a] || 0) + 1) <= 30) {  // the console restarted under it
       $("xrNote").innerHTML = `<b>The console restarted during this read.</b> It carries on by itself within a minute (anything already read is kept, and an unconfirmed read is priced again). <span class="muted small">Waiting…</span>`;
-      rrTimer = setTimeout(() => watchReread(a), 4000);
+      rrTimer = later(() => watchReread(a), 4000);
       return;
     }
     if (!j && rrLost[a] > 30) { $("xrNote").innerHTML = `<b>The read did not carry on after the console restarted.</b> Press <b>Re-read this account</b> again: what was already read is kept.`; rrSeen[a] = ""; rrLost[a] = 0; return; }
@@ -2770,10 +2779,10 @@ section.nodata .card:not(.empty-state) { display: none; }
     if (!j || (rrSeen[a] === undefined && !busy && j.status !== "confirm")) { $("xrNote").innerHTML = RR_NOTE; rrSeen[a] = j ? j.status : ""; return; }
     if (busy) {
       $("xrNote").innerHTML = j.stopping ? loading("Stopping: cancelling the queries running now. What was read so far is kept…") : `${j.total ? rrProgress(j) : loading("Reading the security groups and finding the flow logs…")}<div class="acts"><button class="btn sm" data-rr="stop" data-id="${j.id}">Stop</button></div>`;
-      rrTimer = setTimeout(() => watchReread(a), 2000);
+      rrTimer = later(() => watchReread(a), 2000);
     } else if (j.status === "confirm") {
       $("xrNote").innerHTML = `<div class="flash" style="margin:0 0 6px"><b>Not read yet: press the button below to start.</b> The account stays at what was read before until you do.</div><b>${(j.hours || 0).toLocaleString()} hours not read yet</b> (${j.total.toLocaleString()} slices): about <b>${j.cost == null ? "an unknown amount" : money2(j.cost)}</b> of Logs Insights.<div class="acts"><button class="btn sm primary pulse" data-rr="confirm" data-id="${j.id}">Read for ${j.cost == null ? "the cost shown later" : money2(j.cost)}</button><button class="btn sm quiet" data-rr="stop" data-id="${j.id}">Cancel</button></div>`;
-      rrTimer = setTimeout(() => watchReread(a), 5000);
+      rrTimer = later(() => watchReread(a), 5000);
     } else {
       $("xrNote").innerHTML = `<b>${j.status === "done" ? "Re-read" : esc(j.status)}</b>${last ? `: ${last}` : ""}`;
       if (j.status === "done" && rrSeen[a] !== "done") loadFixPlan().catch(() => {});  // the plan from what was just read
@@ -3312,7 +3321,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     else note.innerHTML = `${loading(`Reading: ${b.read || 0} of ${b.to_read} accounts done${b.eta ? `, about ${Math.ceil(b.eta / 60)} min left` : ""}`)} ${stop}`;
     $("fReadGo")?.addEventListener("click", (e) => act(e.target, async () => { await api("/api/read/all/confirm", {}); drawReadNow(); }));
     $("fReadStop")?.addEventListener("click", (e) => act(e.target, async () => { await api("/api/read/all/stop", {}); drawReadNow(); }));
-    readPoll = setTimeout(drawReadNow, 3000);
+    readPoll = later(drawReadNow, 3000);
   }
   $("fReadNow").addEventListener("click", (e) => act(e.target, async () => {
     const acct = $("fAcct").value;
@@ -3352,7 +3361,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     $("tab-refused").classList.toggle("nodata", !refusedData.accounts.length && !building);
     drawRefused();
     clearTimeout(refusedAgain);
-    if (building || old || B?.running) refusedAgain = setTimeout(() => { if ($("fRange").value === range && !$("tab-refused").hidden) loadRefused().catch(() => {}); }, 4000);
+    if (building || old || B?.running) refusedAgain = later(() => { if ($("fRange").value === range && !$("tab-refused").hidden) loadRefused().catch(() => {}); }, 4000);
   }
   let refusedAgain = 0, attAll = false;
   // Accounts that need attention, worst first by the order chosen; the others behind a button
@@ -4314,7 +4323,7 @@ section.nodata .card:not(.empty-state) { display: none; }
       }).join("")}</tbody></table>` : "";
     if (F === OWN) drawOwnerRisk(A);
     for (const b of $(F.id + "List").querySelectorAll("[data-fopen]")) b.addEventListener("click", () => { F.pick = b.dataset.fopen; drawFocus(A, F); });
-    if (M.owners_pending && !focusTimer) focusTimer = setTimeout(async () => { focusTimer = null; if (!$("tab-macro").hidden) await loadMacro(); }, 5000);
+    if (M.owners_pending && !focusTimer) focusTimer = later(async () => { focusTimer = null; if (!$("tab-macro").hidden) await loadMacro(); }, 5000);
   }
   let focusTimer = null;
   // Every owner's risk points under each lens, side by side: who to talk to, and about which kind of risk.
@@ -4346,7 +4355,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     clearTimeout(macroAgain);
     if (M.building) {  // shown at once from the accounts built; the rest are being built and arrive by themselves
       $("mNote").innerHTML = loading(`${M.accounts.length} accounts shown · ${M.building} more being worked out, the page fills in by itself`);
-      macroAgain = setTimeout(() => { if ($("mRange").value === range) loadMacro().catch(() => {}); }, 4000);
+      macroAgain = later(() => { if ($("mRange").value === range) loadMacro().catch(() => {}); }, 4000);
     }
   }
   function noFlowLogs(n) {
@@ -4539,7 +4548,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     clearTimeout(overAgain);
     if (O.building) {  // the rest of the accounts are being built; they fill in by themselves
       $("oNote").innerHTML = loading(`${O.accounts.length} accounts shown · ${O.building} more being worked out, the page fills in by itself`);
-      overAgain = setTimeout(() => { if ($("oRange").value === range) loadOver().catch(() => {}); }, 4000);
+      overAgain = later(() => { if ($("oRange").value === range) loadOver().catch(() => {}); }, 4000);
     }
   }
   function drawOver() {

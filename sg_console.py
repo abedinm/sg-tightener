@@ -290,6 +290,8 @@ class Console:
         self._reports_mem: dict | None = None
         self._sched_wait = ""  # why a scheduled read due now has not started
         self._builds: dict = {}  # "kind|range" -> progress of the latest report build, for the page and the log
+        self._report_gen = 0  # counts report rows written: a poll's answer is made again only when it moved
+        self._polled: dict = {}  # (path, range) -> (what it depends on, the answer's bytes)
         self.sso = sso
         self.keys = keys  # sg_keys.Keys: signing in with a profile or keys on this computer instead of SSO
         self.batch: dict | None = None  # reading many accounts at once (an OU)
@@ -1712,6 +1714,7 @@ class Console:
         """Keep the rows named by ``keys`` (all of them by default) in the database."""
         import sg_store
 
+        self._report_gen += 1
         rows = self._reports_mem or {}
         try:
             sg_store.save_report_rows(_kind_version, {k: rows[k] for k in (rows if keys is None else keys)
@@ -2678,6 +2681,24 @@ class Console:
             b["status"] = "stopped"
         return self.batch_status()
 
+    def report_answer(self, path: str, range_key: str, make) -> tuple[bytes, str]:
+        """(JSON bytes, tag) of a report the page asks for every few seconds while rows are built. Made again only
+        when what it depends on moved (rows written, a build's progress, the read, the accounts' reads) or a
+        minute passed; otherwise the bytes of the last answer (each answer was megabytes, made under the lock)."""
+        import sg_review
+
+        b = self.batch_status() or {}
+        sig = (self._report_gen, int(time.time() // 60),
+               tuple(sorted((k, v.get("done"), v.get("finished") is None) for k, v in self._builds.items())),
+               json.dumps(b, sort_keys=True, default=str), tuple(sorted(sg_review.stamps().items())))  # fmt: skip
+        tag = hashlib.sha1(repr((path, range_key, sig)).encode()).hexdigest()[:20]
+        hit = self._polled.get((path, range_key))
+        if hit and hit[0] == tag:
+            return hit[1], tag
+        body = json.dumps(make(), default=str).encode()
+        self._polled[(path, range_key)] = (tag, body)
+        return body, tag
+
     def _rec_batch(self, b: dict, jobs: list[dict], stage: str) -> None:
         count: dict[str, int] = {}
         for j in jobs:
@@ -3614,15 +3635,18 @@ def make_handler(console: Console, token: str, port: int):
                     return self._json(200, console.audit(q))
                 if url.path == "/api/requests":
                     return self._json(200, console.requests(q.get("status", "")))
-                if url.path == "/api/macro":
-                    return self._json(200, console.macro(q.get("range", "1m")))
+                if url.path in ("/api/macro", "/api/refused"):  # asked every few seconds while rows are built
+                    rk = q.get("range", "1m" if url.path == "/api/macro" else "24h")
+                    make = (lambda: console.macro(rk)) if url.path == "/api/macro" else (lambda: console.refused(rk))
+                    body, tag = console.report_answer(url.path, rk, make)
+                    if self.headers.get("If-None-Match") == f'"{tag}"':
+                        return self._send(304, b"", "application/json", {"ETag": f'"{tag}"'})
+                    return self._send(200, body, "application/json", {"ETag": f'"{tag}"'})
                 if url.path == "/api/lb-metrics":
                     return self._json(200, console.lb_metrics(_need(q, "account"), int(q.get("days") or 7)))
                 if url.path == "/api/ip":
                     return self._json(200, console.ip_profile(_need(q, "ip"), q.get("proto", ""), q.get("port"),
                                                               q.get("account", "")))  # fmt: skip
-                if url.path == "/api/refused":
-                    return self._json(200, console.refused(q.get("range", "24h")))
                 if url.path == "/api/sso":
                     return self._json(200, console.sso_status())
                 if url.path == "/api/net-check":
