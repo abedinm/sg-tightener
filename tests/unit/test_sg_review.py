@@ -1084,3 +1084,16 @@ def test_a_running_query_is_watched_without_downloading_its_partial_results(monk
     rows, scanned, status = sg_review.run_query(Logs(), ["g"], "q", 0, 3600)
     assert status == "Complete" and rows == [{"flows": "1"}] and scanned == 7
     assert looks == {"describe": 4, "results": 1}, "results fetched once, when it finished"
+
+
+def test_the_labeller_finds_the_narrowest_range_as_a_walk_would():
+    import random
+
+    doc = sg_review.new_doc("111111111111", "t")
+    doc["regions"]["eu-west-1"] = {"snapshot": {"vpcs": [{"id": "vpc-1", "cidrs": ["10.0.0.0/16", "10.0.5.0/24"]}]}}
+    lab = sg_review.Labeller(doc, onprem="10.0.0.0/8,192.168.0.0/16", internal="10.0.5.128/25")
+    rnd = random.Random(7)
+    for _ in range(3000):
+        n = rnd.choice([rnd.randrange(2**32), (10 << 24) + rnd.randrange(1 << 17), (192 << 24) + (168 << 16) + rnd.randrange(1 << 16)])
+        walk = next((x for x in lab.nets if x[0] <= n <= x[1]), None)
+        assert lab._narrowest(n) == walk

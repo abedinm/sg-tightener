@@ -1447,6 +1447,17 @@ class Labeller:
         self.nets6 += sib6
         self.nets.sort(key=lambda n: n[1] - n[0])
         self.nets6.sort(key=lambda n: -n[0].prefixlen)
+        # the narrowest range holding an address, by prefix length (a dict look-up for each), not a walk through
+        # every range of every account read for each address: thousands of comparisons for a public one
+        self._by_len: dict[int, dict[int, tuple]] = {}
+        self._odd: list[tuple] = []  # a range that is not one CIDR block (none expected): walked, as before
+        for i, net in enumerate(self.nets):
+            size = net[1] - net[0] + 1
+            if size & (size - 1) == 0 and net[0] % size == 0:
+                self._by_len.setdefault(33 - size.bit_length(), {}).setdefault(net[0], (i, net))
+            else:
+                self._odd.append((i, net))
+        self._lens = sorted(self._by_len, reverse=True)
         M, S = sg_ipintel.merge, sg_ipintel.subtract
         internal = M(own + others)
         taken = internal
@@ -1488,14 +1499,14 @@ class Labeller:
         except ValueError:
             return {"cat": "internet", "name": str(ip)}
         out = None
-        for first, last, cat, name, cidr, extra in self.nets:
-            if first <= n <= last:
-                out = {"cat": cat, "name": name, "range": cidr, **extra}
-                a = self.intel.asn(n) if extra and "account" not in extra else None
-                if a:  # a named external range: what the AS list knows too
-                    out.update(as_num=a["asn"], owner=a["owner"], cc=a["country"], block=a["block"],
-                               asn=f"AS{a['asn']} {a['owner']}".strip() + (f" ({a['country']})" if a["country"] else ""))  # fmt: skip
-                break
+        hit = self._narrowest(n)
+        if hit:
+            _first, _last, cat, name, cidr, extra = hit
+            out = {"cat": cat, "name": name, "range": cidr, **extra}
+            a = self.intel.asn(n) if extra and "account" not in extra else None
+            if a:  # a named external range: what the AS list knows too
+                out.update(as_num=a["asn"], owner=a["owner"], cc=a["country"], block=a["block"],
+                           asn=f"AS{a['asn']} {a['owner']}".strip() + (f" ({a['country']})" if a["country"] else ""))  # fmt: skip
         if out is None:
             for (a, b), cidr in zip(PRIVATE, PRIVATE_V4):
                 if a <= n <= b:
@@ -1507,6 +1518,21 @@ class Labeller:
         out["net"] = f"{out['cat']}|{out['name']}"
         self._memo[ip] = out
         return out
+
+    def _narrowest(self, n: int) -> tuple | None:
+        """The first of ``self.nets`` (narrowest first, in their order) holding address ``n``."""
+        best = None
+        for plen in self._lens:
+            got = self._by_len[plen].get(n >> (32 - plen) << (32 - plen) if plen else 0)
+            if got is not None:
+                best = got
+                break
+        for i, net in self._odd:
+            if net[0] <= n <= net[1]:
+                if best is None or i < best[0]:
+                    best = (i, net)
+                break
+        return best[1] if best else None
 
     def _external(self, ip: str) -> dict:
         """A public IP address, IPv4 or IPv6, from the published lists (and the names file's AS numbers)."""
