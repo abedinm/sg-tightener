@@ -2080,7 +2080,7 @@ class Console:
                 self._priced_put(job)
                 return
             regions = job["regions"]
-            doc = sg_review.load(job["account"])  # loaded once
+            doc = sg_review.load_for_read(job["account"])  # loaded once, without its flow-log rows: pricing needs none
             if regions == ["all"] and job.get("flow_regions"):
                 found = self._flow_regions(job["account"], "all", doc)
                 if found != "all":
@@ -2408,7 +2408,7 @@ class Console:
         if regions != "all":
             return regions
         try:
-            doc = doc or (sg_review.load(account) if account in sg_review.cached_accounts() else None)
+            doc = doc or (sg_review.load(account, rows=False) if account in sg_review.cached_accounts() else None)
         except Exception:  # noqa: BLE001 - an unreadable cache is read again in full
             doc = None
         found = sorted(r for r, x in ((doc or {}).get("regions") or {}).items() if x.get("query_sets"))

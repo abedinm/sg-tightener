@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Reads use a fraction of the memory**: a read process no longer loads the flow-log rows the account already has saved (a read only adds slices, and saved slices are never written again). Each held most of a gigabyte, up to 20 GB across the console, and pushed the Mac into swap.
+- **Reads use a fraction of the memory**: a read process, and pricing a read, no longer load the flow-log rows the account already has saved (a read only adds slices, and saved slices are never written again). Each held most of a gigabyte, up to 20 GB across the console, and pushed the Mac into swap; pricing loaded them inside the console, which took 25 s to answer while it did.
 - **Kafka replies are no longer internal scans**: an Amazon MSK broker (found by its interface's description, in any account read) refused only on clients' high ports gets a low **Kafka replies** verdict and loses the *scanning* mark. New reads also count traffic from a Kafka port (9092 to 9098) without SYN as replies.
 - **PrivateLink endpoint** pill on refused traffic whose destination is a PrivateLink (VPC) endpoint, in the refused table and on IPs of Interest: a different risk from reaching a host.
 - **The console stays responsive while many accounts are read**: each account's flow-log read runs in a process of its own.  At most 8 read at once (fewer on a small Mac): 24 at once filled the memory and swap, and the database stalled. Read inside the console, 24 accounts' query results held its single interpreter lock and a page took a minute or never loaded; reads also use more than one core now. A restart stops the read processes, and the next start carries on.
