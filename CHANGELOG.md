@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The console stays responsive while many accounts are read**: each account's flow-log read runs in a process of its own. Read inside the console, 24 accounts' query results held its single interpreter lock and a page took a minute or never loaded; reads also use more than one core now. A restart stops the read processes, and the next start carries on.
+
 ## 5.61.0 - 2026-11-30
 
 - **IPs of Interest: Scanning Assets** shows the destination accounts (the source's own account marked *own*), a **self to self** or **cross-account** pill on internal sources, and two port columns: **Ports tried** (every port on every address) and **Distinct ports tried**.

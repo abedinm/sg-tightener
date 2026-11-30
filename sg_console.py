@@ -77,6 +77,7 @@ def _report_procs() -> int:
 
 
 REPORT_PROCS = int(os.environ.get("SG_REPORT_PROCS") or _report_procs())
+READ_PROCS = os.environ.get("SG_READ_PROCS", "1") != "0"  # each account's flow-log read in its own process
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
 # A report kind whose rows changed shape since REPORT_CACHE_VERSION: only that kind is rebuilt (a single global bump
 # rebuilt every report of every account at once). 9: own interfaces carry launch time, image and VPC.
@@ -2169,9 +2170,8 @@ class Console:
             job.update(done=d0 + done, total=d0 + total, bytes=b0 + nbytes, secs=secs, hours_total=x.get("hours_total"))
 
         try:
-            doc = sg_review.load(job["account"]) or sg_review.new_doc(job["account"], job.get("name", ""))
-            state = sg_review.run_read(x["sess"], doc, x["tasks"], job["days"], x["now"], x["stop"].is_set, progress)
-            del doc
+            state = read_slices(job["account"], job.get("name", ""), x["sess"], x["tasks"], job["days"], x["now"],
+                                x["stop"], progress)  # fmt: skip
             state = {"done": d0 + state["done"], "bytes": b0 + state["bytes"]}
             job.update(done=state["done"], bytes=state["bytes"])
             job["status"] = "stopped" if x["stop"].is_set() else "done"
@@ -2476,10 +2476,8 @@ class Console:
                 return
             j["status"] = "running"
             try:
-                doc = sg_review.load(j["account"]) or sg_review.new_doc(j["account"], j.get("name", ""))
-                got = sg_review.run_read(x["sess"], doc, new, j["days"], now, x["stop"].is_set,
-                                         lambda d, t, n, *_: j.update(done=d, total=len(tasks), bytes=n))  # fmt: skip
-                del doc  # loaded for this pass only: holding every account's at once filled the memory
+                got = read_slices(j["account"], j.get("name", ""), x["sess"], new, j["days"], now, x["stop"],
+                                  lambda d, t, n, *_: j.update(done=d, total=len(tasks), bytes=n))  # fmt: skip
                 first[j["id"]] = (got["done"], got["bytes"])
             except Exception:  # the second pass reads it again and reports the failure
                 LOG.exception("first pass of %s failed", j["account"])
@@ -3669,6 +3667,100 @@ def _plan_job(account: str, days: int, groups: dict, assets: dict, start, end) -
     return out
 
 
+def _read_child(data_dir: str, account: str, name: str, creds: tuple, region: str, tasks: list, days: int,
+                now: float, stop, out) -> None:
+    """One account's flow-log read, in its own process (sg_review.run_read). Read in the console's process, 24
+    accounts' query results (pure-Python JSON parsing) held its one interpreter lock, and the console took a
+    minute to answer a page. Progress and the end go back on ``out``; ``stop`` cancels the queries."""
+    import boto3
+
+    import sg_review
+
+    _child_init(data_dir, nice=True)
+    parent = os.getppid()
+
+    def orphaned() -> bool:  # the console stopped (a restart): stop too, or the next start reads it twice
+        return stop.is_set() or os.getppid() != parent
+
+    try:
+        sess = sg_review.SafeSession(boto3.Session(aws_access_key_id=creds[0], aws_secret_access_key=creds[1],
+                                                   aws_session_token=creds[2], region_name=region))  # fmt: skip
+        doc = sg_review.load(account) or sg_review.new_doc(account, name)
+        state = sg_review.run_read(sess, doc, tasks, days, now, orphaned,
+                                   lambda d, t, n, secs=0: out.put(("p", d, t, n, secs)))  # fmt: skip
+        out.put(("done", {"done": state["done"], "bytes": state["bytes"], "secs": state.get("secs", 0)}))
+    except BaseException as exc:  # noqa: BLE001 - said to the console, which marks the read failed
+        out.put(("err", f"{type(exc).__name__}: {exc}"[:500]))
+
+
+def _frozen(sess):
+    """(key, secret, token) of a session's credentials, or None when it has none to hand to another process."""
+    try:
+        c = sess.get_credentials()
+        f = c.get_frozen_credentials() if c else None
+    except Exception:  # noqa: BLE001 - not a boto3 session (a test's): read here
+        return None
+    return (f.access_key, f.secret_key, f.token) if f and f.access_key else None
+
+
+def read_slices(account: str, name: str, sess, tasks: list, days: int, now: float, stop: threading.Event,
+                progress=None) -> dict:
+    """sg_review.run_read for one account, in a process of its own when the session's credentials can go with it,
+    so the console keeps answering pages while many accounts are read. The same result: {done, bytes, secs}."""
+    import queue
+
+    import sg_ipintel
+    import sg_review
+
+    creds = _frozen(sess) if READ_PROCS and getattr(sg_review.run_read, "__module__", "") == "sg_review" else None
+    if not creds:  # in this process (a test's stand-in read, or a session without plain credentials)
+        doc = sg_review.load(account) or sg_review.new_doc(account, name)
+        try:
+            return sg_review.run_read(sess, doc, tasks, days, now, stop.is_set, progress)
+        finally:
+            del doc
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    cancel, out = ctx.Event(), ctx.Queue()
+    proc = ctx.Process(target=_read_child, name=f"read-{account}", daemon=True,
+                       args=(str(sg_ipintel.DATA_DIR), account, name, creds, getattr(sess, "region_name", None),
+                             list(tasks), days, now, cancel, out))  # fmt: skip
+    proc.start()
+    result, err = None, ""
+    try:
+        while result is None and not err:
+            if stop.is_set():
+                cancel.set()
+            try:
+                msg = out.get(timeout=1)
+            except queue.Empty:
+                if not proc.is_alive():
+                    try:  # its last words may still be on the way
+                        msg = out.get(timeout=2)
+                    except queue.Empty:
+                        err = f"the read's process ended without a word (exit code {proc.exitcode})"
+                        break
+                else:
+                    continue
+            if msg[0] == "p":
+                if progress:
+                    progress(*msg[1:])
+            elif msg[0] == "done":
+                result = msg[1]
+            else:
+                err = msg[1]
+    finally:
+        if result is None and not err:
+            cancel.set()
+        proc.join(60)
+        if proc.is_alive():
+            proc.terminate()
+    if err:
+        raise RuntimeError(err)
+    return result
+
+
 def _plan_file(account: str):
     import sg_ipintel
     import sg_store
@@ -4285,6 +4377,10 @@ def _journal_start(console: Console, args) -> None:
     def term(signum, _frame):  # as quick as before: recorded, then gone (reads carry on at the next start)
         console._rec("system", "console stopped: asked to by the system (an upgrade, Always running switched off, "
                      "or logging out)", stopped=True, signal=signum)  # fmt: skip
+        import multiprocessing
+
+        for child in multiprocessing.active_children():  # reads in processes of their own: carried on at the next start
+            child.terminate()
         os._exit(0)
 
     try:
