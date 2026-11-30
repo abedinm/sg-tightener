@@ -82,6 +82,7 @@ READ_PROCS = os.environ.get("SG_READ_PROCS", "1") != "0"  # each account's flow-
 # memory and swap and the Mac had to be restarted (2026-11-30). Now at most a quarter of the cores and one per
 # 12 GB of memory (2 on a 32 GB, 10-core Mac), and another starts only while macOS reports memory to spare.
 READ_PROC_MAX = int(os.environ.get("SG_READ_PROC_MAX") or max(1, min(3, (os.cpu_count() or 4) // 4, _mem_bytes() // (12 << 30))))
+HEAVY_MAX = int(os.environ.get("SG_HEAVY_MAX") or max(2, min(4, _mem_bytes() // (10 << 30))))  # 3 on a 32 GB Mac
 READ_MEM_FLOOR = 35  # kern.memorystatus_level, the share of memory macOS counts free: below it no second read starts
 READ_PROC_GATE = threading.BoundedSemaphore(READ_PROC_MAX)
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
@@ -900,10 +901,7 @@ class Console:
         (in memory and on disk) until that account's read changes; one being written right now keeps its
         last row until it settles, so a long OU read does not rebuild every report on every page load.
         What is missing is built in parallel processes: the build is CPU work, one account at a time."""
-        with self._report_lock:  # one build of each report at a time: a second page load waits for it, not repeats it
-            gate = self._report_gates.setdefault((kind, range_key), threading.Lock())
-        with gate:
-            out, stale = self._reports_now(kind, range_key, names)
+        out, stale = self._reports_now(kind, range_key, names)
         if stale:  # shown at once from the last rows, brought up to date in the background
             key = ("refresh", kind, range_key)
             with self._report_lock:
@@ -916,7 +914,15 @@ class Console:
 
     def _reports_now(self, kind: str, range_key: str, names: dict, stale_ok: bool = True) -> tuple[dict, bool]:
         """(rows, some shown stale). With ``stale_ok`` an account read since its row was built keeps that row
-        (rebuilt later, in the background); only accounts with no row at all are built before answering."""
+        (rebuilt later, in the background); only accounts with no row at all are built before answering. One build
+        of each report at a time, whoever asks (a page, the warm-up, the refresh): a second waits for it and then
+        finds the rows built, where three at once each loaded every account's rows."""
+        with self._report_lock:
+            gate = self._report_gates.setdefault((kind, range_key), threading.Lock())
+        with gate:
+            return self._reports_locked(kind, range_key, names, stale_ok)
+
+    def _reports_locked(self, kind: str, range_key: str, names: dict, stale_ok: bool) -> tuple[dict, bool]:
         import sg_review
 
         now, todo, out, stale = time.time(), [], {}, False
@@ -973,24 +979,30 @@ class Console:
 
         args = [(kind, a, n, range_key) for a, n in items]
         try:
-            if len(items) < 8 or REPORT_PROCS < 2:
+            if REPORTS_WAIT or getattr(sg_review.report_row, "__module__", "") != "sg_review":  # tests: here, at once
                 for x in args:
                     took(x[1], sg_review.report_row_safe(x))
             else:
                 import multiprocessing
 
-                try:
-                    # a process is replaced after a few accounts: one large account leaves gigabytes behind in the
-                    # process that built it, and a long-lived one would keep them for every account after
-                    with REPORT_GATE, multiprocessing.get_context("spawn").Pool(
-                            min(REPORT_PROCS, len(items)), maxtasksperchild=4, **_child_data_dir(nice=True)) as pool:
-                        for (_, a, _, _), got in zip(args, pool.imap(sg_review.report_row_safe, args, chunksize=1)):
-                            took(a, got)
-                except Exception:  # processes not available here: build the rest one by one
-                    LOG.exception("building %s reports in parallel failed after %d; building the rest one by one",
-                                  kind, len(out))
-                    for x in args[len(out):]:
-                        took(x[1], sg_review.report_row_safe(x))
+                # Always in processes of their own, even one account: built in the console's process, a large
+                # account's rows (gigabytes) held its interpreter lock for minutes and stayed in its memory.
+                with REPORT_GATE:
+                    n = HEAVY.take(min(REPORT_PROCS, len(items)))
+                    try:
+                        # a process is replaced after a few accounts: one large account leaves gigabytes behind in
+                        # the process that built it, and a long-lived one would keep them for every account after
+                        with multiprocessing.get_context("spawn").Pool(n, maxtasksperchild=4,
+                                                                       **_child_data_dir(nice=True)) as pool:  # fmt: skip
+                            for (_, a, _, _), got in zip(args, pool.imap(sg_review.report_row_safe, args, chunksize=1)):
+                                took(a, got)
+                    except Exception:  # processes not available here: build the rest one by one
+                        LOG.exception("building %s reports in processes failed after %d; building the rest here",
+                                      kind, len(out))
+                        for x in args[len(out):]:
+                            took(x[1], sg_review.report_row_safe(x))
+                    finally:
+                        HEAVY.give(n)
         finally:
             st["finished"] = time.time()
             LOG.info("built %s %s: %d of %d account(s) in %.0f s, %d failed", kind, range_key, st["done"],
@@ -2704,7 +2716,10 @@ class Console:
                             # a fresh process for every plan: one of 15 million rows peaks near 8 GB, given back at once
                             self._plan_pool = multiprocessing.get_context("spawn").Pool(PLAN_PROCS, maxtasksperchild=1,
                                                                                         **_child_data_dir())  # fmt: skip
-                        pending = self._plan_pool.apply_async(_plan_job, (account, days, groups, assets, start, end))
+                        HEAVY.take(1)  # a plan holds the account's rows: within the memory budget
+                        pending = self._plan_pool.apply_async(_plan_job, (account, days, groups, assets, start, end),
+                                                              callback=lambda _r: HEAVY.give(1),
+                                                              error_callback=lambda _e: HEAVY.give(1))  # fmt: skip
                     self._plan_pending[key] = pending
             try:
                 out = pending.get(PLAN_TIMEOUT)
@@ -3732,8 +3747,34 @@ def _read_child(data_dir: str, account: str, name: str, creds: tuple, region: st
         out.put(("err", f"{type(exc).__name__}: {exc}"[:500]))
 
 
-_READS = [0]  # read processes running now
-_READS_LOCK = threading.Lock()
+class _Heavy:
+    """One budget for every process that can hold gigabytes: flow-log reads, report builders and plans. Reads (2),
+    reports (2) and plans (2) each had a limit of their own, so all six could run at once. At most HEAVY_MAX run
+    together, and one more starts only while macOS reports memory to spare; the first always goes."""
+
+    def __init__(self) -> None:
+        self.used = 0
+        self.cond = threading.Condition()
+
+    def take(self, want: int = 1, stop: threading.Event | None = None) -> int:
+        """Wait for room for up to ``want`` processes; how many may start (0: ``stop`` was set while waiting)."""
+        with self.cond:
+            while True:
+                if stop is not None and stop.is_set():
+                    return 0
+                if self.used == 0 or (self.used < HEAVY_MAX and _mem_free_pct() >= READ_MEM_FLOOR):
+                    got = max(1, min(want, HEAVY_MAX - self.used))
+                    self.used += got
+                    return got
+                self.cond.wait(5)
+
+    def give(self, n: int) -> None:
+        with self.cond:
+            self.used = max(0, self.used - n)
+            self.cond.notify_all()
+
+
+HEAVY = _Heavy()
 
 
 def _mem_free_pct() -> int:
@@ -3776,21 +3817,17 @@ def read_slices(account: str, name: str, sess, tasks: list, days: int, now: floa
         finally:
             del doc
 
-    while True:  # a turn: as many reads at once as the memory holds
+    while not READ_PROC_GATE.acquire(timeout=1):  # a turn among the reads
         if stop.is_set():
             return {"done": 0, "bytes": 0, "secs": 0}
-        if READ_PROC_GATE.acquire(timeout=1):
-            with _READS_LOCK:
-                if _READS[0] == 0 or _mem_free_pct() >= READ_MEM_FLOOR:  # the first read always goes
-                    _READS[0] += 1
-                    break
-            READ_PROC_GATE.release()
-            stop.wait(5)  # the Mac is short of memory: wait for a read to end
     try:
-        return _read_in_process(account, name, sess, creds, tasks, days, now, stop, progress)
+        if not HEAVY.take(1, stop):  # and room in memory, shared with report and plan builds
+            return {"done": 0, "bytes": 0, "secs": 0}
+        try:
+            return _read_in_process(account, name, sess, creds, tasks, days, now, stop, progress)
+        finally:
+            HEAVY.give(1)
     finally:
-        with _READS_LOCK:
-            _READS[0] -= 1
         READ_PROC_GATE.release()
 
 

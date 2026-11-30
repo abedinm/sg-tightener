@@ -74,8 +74,21 @@ def test_a_read_process_keeps_only_unsaved_rows_in_memory():
 
 def test_a_second_read_waits_while_the_mac_is_short_of_memory(monkeypatch):
     monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 10)
-    monkeypatch.setattr(sg_console, "_READS", [1])  # one read running already
+    monkeypatch.setattr(sg_console.HEAVY, "used", 1)  # a read (or a report build) running already
     stop = threading.Event()
     threading.Timer(0.3, stop.set).start()
     got = sg_console.read_slices("111122227777", "Test", _sess(), [], 1, 1_800_000_000.0, stop)
     assert got == {"done": 0, "bytes": 0, "secs": 0}, "it never started, and Stop ended the wait"
+
+
+def test_reads_reports_and_plans_share_one_memory_budget(monkeypatch):
+    h = sg_console._Heavy()
+    monkeypatch.setattr(sg_console, "HEAVY_MAX", 3)
+    monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 90)
+    assert h.take(2) == 2 and h.take(5) == 1, "a report pool is sized to the room left"
+    stop = threading.Event()
+    threading.Timer(0.2, stop.set).start()
+    assert h.take(1, stop) == 0, "full: waits, and Stop ends the wait"
+    h.give(3)
+    monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 5)
+    assert h.take(2) == 2, "the first always goes, however short of memory"

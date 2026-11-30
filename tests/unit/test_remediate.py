@@ -259,13 +259,15 @@ def test_a_plan_is_built_in_another_process_and_a_second_request_waits_for_the_s
     calls, gate = [], threading.Event()
 
     class Pool:
-        def apply_async(self, fn, args):
+        def apply_async(self, fn, args, callback=None, error_callback=None):
             calls.append(args)
 
             class R:
                 def get(self, timeout=None):
                     gate.wait(5)
-                    return sg_console._plan_job(*args)
+                    got = sg_console._plan_job(*args)
+                    callback(got)  # gives back its place in the memory budget
+                    return got
 
                 def ready(self):
                     return gate.is_set()
