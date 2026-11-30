@@ -262,7 +262,7 @@ class _FakeLogs:
     def get_query_results(self, queryId):
         kw = self.q[queryId]
         span = kw["endTime"] + 1 - kw["startTime"]
-        detail = "sum(f_bytes)" in kw["queryString"]
+        detail = "dport, f_action as action" in kw["queryString"]
         n = sg_flows.ROWS if detail and span > getattr(self, "fits", 3600) else 2
         row = [{"field": "src", "value": "10.0.0.5"}, {"field": "dst", "value": "10.0.1.1"},
                {"field": "eni", "value": "eni-1"}, {"field": "proto", "value": "6"},

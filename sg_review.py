@@ -395,7 +395,7 @@ def detail_query(log_format: str | None, vpc_ranges: list[str], fold: bool | str
         return (
             f"{head}"
             f" | fields {port} as dport"
-            f" | stats count(*) as flows, sum(f_bytes) as bytes by {src} as src, {dst} as dst,"
+            f" | stats count(*) as flows by {src} as src, {dst} as dst,"
             f" f_interface_id as eni, f_protocol as proto, dport, f_action as action | sort flows desc | limit {ROWS}"
         )
     rst = "floor(f_tcp_flags / 4) % 2"
@@ -406,7 +406,7 @@ def detail_query(log_format: str | None, vpc_ranges: list[str], fold: bool | str
     return (
         f"{head}"
         f" | fields {port} as dport, {rst} as rst"
-        f" | stats count(*) as flows, sum(f_bytes) as bytes, sum(rst) as resets by {src} as src, {dst} as dst,"
+        f" | stats count(*) as flows, sum(rst) as resets by {src} as src, {dst} as dst,"
         f" f_interface_id as eni, f_protocol as proto, dport, f_action as action{direction} | sort flows desc | limit {ROWS}"
     )
 
@@ -1243,13 +1243,20 @@ def _athena(q: dict, region: str, vpcs: list, s: int, e: int, cancelled, fold=Tr
         return None, 0, str(exc)
 
 
+@functools.lru_cache(maxsize=1)
+def _private_nets() -> dict:
+    return {4: tuple(ipaddress.ip_network(c) for c in PRIVATE_V4), 6: tuple(ipaddress.ip_network(c) for c in PRIVATE_V6)}
+
+
+@functools.lru_cache(maxsize=1 << 16)
 def _is_public(ip) -> bool:
-    """An internet address: outside PRIVATE_V4 / PRIVATE_V6 (the same test ``_private`` makes in a query)."""
+    """An internet address: outside PRIVATE_V4 / PRIVATE_V6 (the same test ``_private`` makes in a query). Asked
+    for every row read, of the same few thousand addresses: parsed once each, against networks parsed once."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return not any(a in ipaddress.ip_network(c) for c in (PRIVATE_V4 if a.version == 4 else PRIVATE_V6))
+    return not any(a in n for n in _private_nets()[a.version])
 
 
 def public_rows(rows: list[list]) -> tuple[list[list], list[list]]:
@@ -5416,20 +5423,20 @@ def resets_summary(doc: dict, range_key: str = "1m", names: list | None = None) 
                 if 0 <= b < nb:
                     x["series"][b] += n
     # each source's connections to the interfaces it was reset on, for the share reset
-    flows: dict[tuple, int] = {}
+    totals: dict[str, int] = {}  # per source: summing a (source, interface) map per source was quadratic
     for c in win:
         for src, _dst, eni, _p, _port, action, f in c.get("rows") or []:
             if src in src_of and eni in src_of[src]["enis"]:
-                flows[(src, eni)] = flows.get((src, eni), 0) + (f or 0)
+                totals[src] = totals.get(src, 0) + (f or 0)
         for src, f, *_rest in c.get("pub") or []:
             if src in src_of:
-                flows[(src, "-")] = flows.get((src, "-"), 0) + (f or 0)
+                totals[src] = totals.get(src, 0) + (f or 0)
     rows = []
     for src, s in src_of.items():
         who = lab(src)
         eni = max(s["enis"], key=s["enis"].get)
         e = enis.get(eni) or {}
-        total = sum(v for (x, _), v in flows.items() if x == src)
+        total = totals.get(src, 0)
         n = s["in"] + s["out"]
         share = min(1.0, n / total) if total else None
         internal = who.get("cat") in ("internal", "datacentre") or not _is_public(src)

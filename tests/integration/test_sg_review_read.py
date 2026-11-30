@@ -28,7 +28,7 @@ class _Logs:
         return {"queryId": qid}
 
     def get_query_results(self, queryId):
-        if "sum(f_bytes)" in self.q[queryId]:
+        if "dport, f_action as action" in self.q[queryId]:
             # one scan gives every connection, the refused internet ones too
             rows = [("10.1.2.3", "ACCEPT", "5432"), ("10.9.9.9", "REJECT", "5432"), ("198.51.100.9", "REJECT", "22")]
             res = [[{"field": "src", "value": s}, {"field": "dst", "value": self.dst},
