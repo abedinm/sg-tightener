@@ -2621,10 +2621,15 @@ class Console:
         st = self.store()
         try:
             groups, assets = {}, {}
+            synced: dict = {}  # one query for every group's rules (one a group took 259 queries for 258 groups)
+            for reg, gid, *rule, desc in st.db.execute(
+                    "SELECT region, group_id, direction, proto, from_port, to_port, source, description FROM rules "
+                    "WHERE account = ? AND state = 'synced'", (account,)):  # fmt: skip
+                synced.setdefault((reg, gid), {})[tuple(rule)] = desc
             for _, region in st.regions(account):
                 gs = {}
                 for gid, g in st.groups(account, region).items():
-                    have = st.rules(account, region, gid, "synced")
+                    have = synced.get((region, gid), {})
                     gs[gid] = {**g, "in": {r: d for r, d in have.items() if r[0] == sg_db.IN},
                                "out": {r: d for r, d in have.items() if r[0] == sg_db.OUT}}  # fmt: skip
                 groups[region] = gs
@@ -2726,14 +2731,13 @@ class Console:
             days = int(body.get("days") or sg_remediate.DEFAULT_DAYS)
         except (TypeError, ValueError):
             raise ConsoleError(400, "days is a number")
-        import sg_review
-
-        doc = sg_review.load(account)
-        if not doc:
+        start, end = _date_range(body.get("from"), body.get("to"))
+        # the plan the page showed, kept or built in a process of its own: not the account's whole read loaded
+        # and planned again in the console's process
+        p = self.remediation(account, days, start, end)
+        if p.get("status") == "unknown" and not p.get("groups"):
             raise ConsoleError(409, f"read {account}'s flow logs first: the plan comes from them")
         groups, assets = self._account_groups(account)
-        start, end = _date_range(body.get("from"), body.get("to"))
-        p = sg_remediate.plan(doc, days, groups, assets, start, end)
         st = self.store()
         try:
             made = sg_remediate.propose(st, account, p, groups, assets, list(body.get("groups") or []),
@@ -2788,7 +2792,7 @@ class Console:
             return hit[1]
         import sg_review
 
-        doc = sg_review.load(account)
+        doc = sg_review.load(account, rows=False)  # the load balancers are in the snapshots: no flow-log rows
         regions = sorted({r for r, x in (doc or {}).get("regions", {}).items()
                           if any(e.get("kind") == "load balancer" for e in ((x.get("snapshot") or {}).get("enis") or {}).values())})  # fmt: skip
         if not regions:
