@@ -1947,9 +1947,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                 if x is None:
                     accepted[ak] = [cs, ce, flows]
                 else:
-                    if cs < x[0]:
+                    if cs < x[0]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
                         x[0] = cs
-                    if ce > x[1]:
+                    if ce > x[1]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
                         x[1] = ce
                     x[2] += flows
                 if dport >= EPHEMERAL and not (
@@ -1961,9 +1961,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                     a = act[src] = {"bins": set(), "flows": 0, "first": cs, "last": ce, "days": set(),
                                     "targets": {}, "today": False}  # fmt: skip
                 a["days"].add(day)
-                if cs < a["first"]:
+                if cs < a["first"]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
                     a["first"] = cs
-                if ce > a["last"]:
+                if ce > a["last"]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
                     a["last"] = ce
                 if not a["today"] and cs >= today:
                     a["today"] = True
