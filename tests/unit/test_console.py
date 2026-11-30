@@ -786,7 +786,7 @@ def test_spawned_plan_and_report_processes_use_the_consoles_data_directory(tmp_p
     assert got["initializer"] is sg_console._child_init and got["initargs"] == (str(tmp_path), False)
     import pathlib
     src = pathlib.Path(sg_console.__file__).read_text()
-    assert src.count("**_child_data_dir(") == 3, "every process pool: plans, reports and whole-account reports"
+    assert src.count("**_child_data_dir(") == 4, "every process pool: plans, reports, whole-account reports and one-off builds"
     seen = []
     monkeypatch.setattr(sg_ipintel, "set_data_dir", seen.append)
     sg_console._child_init(str(tmp_path))

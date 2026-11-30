@@ -639,12 +639,9 @@ class Console:
 
                 def run() -> None:
                     try:
-                        doc = sg_review.load(account)
-                        if not doc or not doc.get("chunks"):
+                        html = _in_child(_page_job, account, names, token)  # a big account: minutes, gigabytes
+                        if html is None:
                             raise ConsoleError(404, f"nothing read for {account}")
-                        data = sg_review.page_data(doc, names=names)
-                        data["console"] = {"token": token}
-                        html = sg_review.render_page(data)
                         with self._lock:
                             for k in [k for k in pages if k[0] == account]:
                                 pages.pop(k)  # an older read of it
@@ -2977,15 +2974,16 @@ class Console:
             mtime = None
         if mtime is None:
             return {"read": False, "rules": [], "groups": {}}
-        got = self._verdicts.get(account)
-        if not got or got[0] != mtime:
-            doc = sg_review.load(account)
-            if not doc or not doc.get("chunks"):
-                return {"read": False, "rules": [], "groups": {}}
-            data = sg_review.build(doc, "24h", "", "", sg_review.load_names())  # the rules use the whole read, whatever the window
-            rows = [_plan_rule(r) for r in data.get("rules") or []]
-            got = (mtime, {"days": (data.get("summary") or {}).get("history_days"), "rules": rows})
-            self._verdicts[account] = got
+        with self._report_lock:
+            lock = self._report_gates.setdefault(("verdicts", account), threading.Lock())
+        with lock:  # one build of an account's verdicts at a time: a second request waits for it
+            got = self._verdicts.get(account)
+            if not got or got[0] != mtime:
+                built = _in_child(_verdicts_job, account)  # its whole read, in a process of its own
+                if built is None:
+                    return {"read": False, "rules": [], "groups": {}}
+                got = (mtime, built)
+                self._verdicts[account] = got
         rules = [r for r in got[1]["rules"] if not region or r["region"] == region]
         groups: dict = {}
         for r in rules:
@@ -3762,6 +3760,48 @@ def _asked(body: dict) -> dict:
         elif isinstance(v, dict):
             keep[k] = f"{len(v)} field(s)"
     return keep
+
+
+def _page_job(account: str, names, token: str) -> str | None:
+    """An account's review page (HTML), or None when nothing is read: in a process of its own (_in_child)."""
+    import sg_review
+
+    doc = sg_review.load(account)
+    if not doc or not doc.get("chunks"):
+        return None
+    data = sg_review.page_data(doc, names=names)
+    data["console"] = {"token": token}
+    return sg_review.render_page(data)
+
+
+def _verdicts_job(account: str) -> dict | None:
+    """What the flow logs say each inbound rule should become, from the whole read: in a process of its own."""
+    import sg_review
+
+    doc = sg_review.load(account)
+    if not doc or not doc.get("chunks"):
+        return None
+    data = sg_review.build(doc, "24h", "", "", sg_review.load_names())  # the rules use the whole read, whatever the window
+    return {"days": (data.get("summary") or {}).get("history_days"),
+            "rules": [sg_remediate.plan_rule(r) for r in data.get("rules") or []]}  # fmt: skip
+
+
+def _in_child(fn, *args):
+    """``fn(*args)`` in a fresh process (at low priority, within the memory budget): a build that loads an
+    account's whole read holds gigabytes and minutes of the interpreter lock, which in the console's process
+    stalled every page and kept the memory after. Tests (REPORTS_WAIT) run it here."""
+    import sg_review
+
+    if REPORTS_WAIT or getattr(sg_review.load, "__module__", "") != "sg_review":
+        return fn(*args)
+    import multiprocessing
+
+    HEAVY.take(1)
+    try:
+        with multiprocessing.get_context("spawn").Pool(1, maxtasksperchild=1, **_child_data_dir(nice=True)) as pool:
+            return pool.apply(fn, args)
+    finally:
+        HEAVY.give(1)
 
 
 def multiprocessing_timeout():
