@@ -1062,3 +1062,25 @@ def test_the_macro_row_carries_needed_and_permitted(report):
     _, rep = report
     row = sg_review.macro_row(ACCT, "demo", rep)
     assert 0 < row["needed"] < row["permitted"]
+
+
+def test_a_running_query_is_watched_without_downloading_its_partial_results(monkeypatch):
+    monkeypatch.setattr(sg_review.time, "sleep", lambda s: None)
+    looks = {"describe": 0, "results": 0}
+
+    class Logs:
+        def start_query(self, **_):
+            return {"queryId": "q1"}
+
+        def describe_queries(self, **kw):
+            looks["describe"] += 1
+            assert kw["status"] == "Running"
+            return {"queries": [{"queryId": "q1"}] if looks["describe"] < 4 else []}
+
+        def get_query_results(self, queryId):
+            looks["results"] += 1
+            return {"status": "Complete", "statistics": {"bytesScanned": 7}, "results": [[{"field": "flows", "value": "1"}]]}
+
+    rows, scanned, status = sg_review.run_query(Logs(), ["g"], "q", 0, 3600)
+    assert status == "Complete" and rows == [{"flows": "1"}] and scanned == 7
+    assert looks == {"describe": 4, "results": 1}, "results fetched once, when it finished"

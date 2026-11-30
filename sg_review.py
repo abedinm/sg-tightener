@@ -466,6 +466,11 @@ def run_query(logs, groups: list[str], query: str, start: int, end: int, wait: f
         raise
     waited, pause = 0.0, 1.0
     while waited < wait and not cancelled():
+        if _still_running(logs, qid, groups[0]):  # asked without its rows: a running query's results are partial
+            time.sleep(pause)                      # and were downloaded, and thrown away, on every look
+            waited += pause
+            pause = min(pause * 1.5, 10)
+            continue
         res = with_backoff(lambda: logs.get_query_results(queryId=qid))
         status = res.get("status")
         scanned = int(float((res.get("statistics") or {}).get("bytesScanned") or 0))
@@ -481,6 +486,23 @@ def run_query(logs, groups: list[str], query: str, start: int, end: int, wait: f
     except (ClientError, BotoCoreError) as exc:
         log.debug("could not stop query %s: %s", qid, exc)
     return None, 0, "Cancelled" if cancelled() else "Timeout"
+
+
+def _still_running(logs, qid: str, group: str) -> bool:
+    """Whether a Logs Insights query is still running, from the log group's running queries (a list without any
+    results). False when that cannot be told: its results are then asked for, as before."""
+    if getattr(logs, "_sg_no_describe", False):
+        return False
+    try:
+        got = logs.describe_queries(logGroupName=group, status="Running", maxResults=100)
+        return any(q.get("queryId") == qid for q in got.get("queries") or [])
+    except Exception as exc:  # noqa: BLE001 - throttled, not allowed, or a stand-in without it: look at the results
+        if not (isinstance(exc, ClientError) and "Throttl" in str(exc)):
+            try:  # not allowed (the role lacks logs:DescribeQueries) or not there: not asked again on this client
+                logs._sg_no_describe = True
+            except AttributeError:
+                pass
+        return False
 
 
 # ------------------------------------------------------------------------------------------- snapshot
