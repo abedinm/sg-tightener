@@ -205,7 +205,18 @@ def test_page_has_every_window_and_cannot_be_broken_out_of(tmp_path):
     assert "alert(1)</script>" not in page and "Chart.js v4" in page
     assert "{{DATA}}" not in page and "{{CHART_JS}}" not in page
     body = page.split('<script type="application/json" id="data">', 1)[1].split("</script>", 1)[0]
-    assert json.loads(body)["ranges"]["1m"]["rules"]
+    got = json.loads(body)
+    assert got["common"]["rules"] and "rules" not in got["ranges"]["1m"], "the rules are sent once, not per range"
+
+
+def test_ranges_built_together_match_ranges_built_alone():
+    doc = demo_sg.build_doc(ACCT, time.time(), 30)
+    share: dict = {}
+    for k in sg_review.RANGES:
+        together = sg_review.build(doc, k, "", demo_sg.INTERNAL, share=share)
+        alone = sg_review.build(doc, k, "", demo_sg.INTERNAL)
+        together.pop("fit"), alone.pop("fit")
+        assert json.dumps(together, sort_keys=True, default=str) == json.dumps(alone, sort_keys=True, default=str), k
 
 
 def test_cli_demo_report_approved_and_forget(tmp_path, monkeypatch, capsys):

@@ -1822,10 +1822,17 @@ def _state_at(now_entries: set, events: list, t: float) -> tuple[set, bool]:
 
 
 def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = "", names: list | None = None,
-          assets: bool = False) -> dict:
+          assets: bool = False, share: dict | None = None) -> dict:
+    """One timeline of an account's read. ``share`` (a dict kept by the caller) carries what does not depend on
+    the range from one build of the same doc and inputs to the next: the labelled addresses, the rules table and
+    its fit, the PrivateLink and drift findings and the over-provisioning sums. A page builds six ranges, and
+    worked all of that out six times."""
+    share = {} if share is None else share
     span, step = RANGES.get(range_key, RANGES["1m"])
     chunks = [c for c in doc["chunks"] if c["st"] in ("ok", "cut")]
-    lab = Labeller(doc, onprem, internal, names)
+    if "lab" not in share:
+        share["lab"] = Labeller(doc, onprem, internal, names)
+    lab = share["lab"]
     end = max((c["e"] for c in chunks), default=read_end(time.time()))
     start = _floor(end - span, step)
     nbins = max(1, -(-(end - start) // step))
@@ -1847,9 +1854,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                 groups[gid]["enis"].append(eid)
     own_ips = {ip for e in enis.values() for ip in [*e["ips"], *(e.get("ipv6") or [])]}
     eni_ips = {eid: {*e["ips"], *(e.get("ipv6") or [])} for eid, e in enis.items()}  # built once, not per row
-    covers: dict[tuple, bool] = {}  # (interface, protocol, port) -> whether a rule lets it in; ports fold, so few
+    covers: dict[tuple, bool] = share.setdefault("covers", {})  # (interface, protocol, port) -> a rule lets it in
 
-    to_it: dict[tuple, bool] = {}  # (interface, destination) -> whether the row is traffic to it; rows repeat a lot
+    to_it: dict[tuple, bool] = share.setdefault("to_it", {})  # (interface, destination) -> traffic to it; rows repeat
 
     def relevant(eni_id, src, dst) -> bool:
         if src in own_ips and (eni_id not in enis or src in eni_ips[eni_id]):
@@ -1998,12 +2005,12 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     now_entries = {
         g["id"]: {(r["proto"], r["from"], r["to"], s) for r in g["rules"] for s in _entries(r)} for g in logged_groups
     }
-    memo: dict[tuple, list] = {}
+    memo: dict[tuple, list] = share.setdefault("over_memo", {})  # the same groups' rules: the same sums, any range
     # Per asset (network interface): never-seen addresses that can reach it through any of its groups, per period.
     logged_ids = {g["id"] for g in logged_groups}
     asset_enis = [e for e, x in enis.items() if x["groups"]] if assets else []
     asset_over: dict[str, list] = {e: [0] * nbins for e in asset_enis}
-    asset_memo: dict[tuple, int] = {}
+    asset_memo: dict[tuple, int] = share.setdefault("asset_memo", {})
     # Remediated: in each period, the never-seen addresses taken away by rule changes that removed or narrowed
     # entries (CloudTrail), group by group, so a widening elsewhere does not hide a fix and nothing else counts
     fixed_series, fixed_groups = [0] * nbins, [0] * nbins
@@ -2047,8 +2054,10 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         for evs in ev_by_group.values() for ev in evs if start <= ev["t"] < end
     ]  # fmt: skip
 
-    rules = _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_first, cut_regions, end)
-    fit = fit_model(rules, lab)
+    if "rules" not in share:  # the whole read, whatever the range (fit_model changes the rules in place: once)
+        share["rules"] = _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_first, cut_regions, end)
+        share["fit"] = fit_model(share["rules"], lab)
+    rules, fit = share["rules"], share["fit"]
     open_rules = [r for r in rules if r["status"] == "open"]
     asset_rows = _asset_rows(asset_enis, asset_over, enis, groups, snaps, rules, logged_ids) if assets else None
 
@@ -2076,7 +2085,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     attention = needs_attention(ctx, verdicts, let_in)
     for it in attention:
         it["new"] = sum(1 for s in it["srcs"] if nov.get(s, {}).get("new"))
-    privatelink = privatelink_findings(doc, rules)
+    if "privatelink" not in share:
+        share["privatelink"] = privatelink_findings(doc, rules)
+    privatelink = share["privatelink"]
     pl_inventory = _pl_inventory(snaps, act, rej, lab, groups)
     inet_in: dict[tuple, set] = {}
     for src, a in act.items():
@@ -2085,7 +2096,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         for (eni, proto, port) in a["targets"]:
             inet_in.setdefault((eni, proto, port), set()).add(src)
     posture = posture_findings(doc, inet_in, egress_seen, lab)
-    drift = drift_findings(doc, end + LAG)
+    if "drift" not in share:
+        share["drift"] = drift_findings(doc, end + LAG)
+    drift = share["drift"]
     attention = sorted([p for p in drift if p["sev"] in ATTENTION] + attention
                        + [p for p in privatelink + posture if p["sev"] in ATTENTION],
                        key=lambda it: SEV_RANK[it["sev"]])  # fmt: skip
@@ -4223,7 +4236,12 @@ def page_data(doc: dict, onprem: str = "", internal: str = "", now: float | None
     days = (end - first) / DAY if first is not None else 0
     keys = [k for k, (span, _) in RANGES.items() if span <= (days + 0.5) * DAY] or ["24h"]
     # every window is built, read or not: one longer than the read shows its unread part as having no data
-    ranges = {k: build(doc, k, onprem, internal, names) for k in RANGES}
+    share: dict = {}  # what every range has in common, worked out once
+    ranges = {k: build(doc, k, onprem, internal, names, share=share) for k in RANGES}
+    common = {k: ranges["24h"][k] for k in ("rules", "groups", "privatelink", "drift")}  # the same in every range: sent once
+    for rep in ranges.values():
+        for k in common:
+            rep.pop(k, None)
     fits = [rep.pop("fit", None) for rep in ranges.values()]  # the rules are read over the whole read: keep one
     regions = [r for r, x in doc["regions"].items() if x.get("query_sets")]
     return {
@@ -4238,6 +4256,7 @@ def page_data(doc: dict, onprem: str = "", internal: str = "", now: float | None
         "accounts": {a["account"]: a.get("name", "") for a in siblings(doc)},  # a year is a bar a week: offered, not opened on
         "ranges": ranges,
         "fit": fits[-1] or {"rules": [], "labels": {}, "cap": FIT_CAP},
+        "common": common,  # rules, groups, PrivateLink and drift: put back into every range by the page
         "reach": reach_model(doc),
         "hosts": hosts_model(doc),
         "names": len(names or []),

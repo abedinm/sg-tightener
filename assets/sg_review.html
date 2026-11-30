@@ -329,6 +329,8 @@ details.xr-fold > summary { margin: 0 0 10px; }
 (() => {
   "use strict";
   const DATA = JSON.parse(document.getElementById("data").textContent);
+  // what every range has in common is sent once (rules, groups, PrivateLink, drift): every range gets it back
+  for (const rep of Object.values(DATA.ranges || {})) for (const [k, v] of Object.entries(DATA.common || {})) if (rep[k] === undefined) rep[k] = v;
   const $ = (s) => document.querySelector(s);
   const EMPTY = "—";
   const CATS = ["internal", "datacentre", "aws", "saas", "internet"];
