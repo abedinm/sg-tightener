@@ -811,6 +811,14 @@ def test_every_account_read_names_its_vpcs_in_the_others_reviews():
     assert sg_review.Labeller(doc, internal="10.40.0.0/16 Payments")("10.40.3.4")["name"] == "Payments"  # named wins
 
 
+def test_a_source_that_is_not_an_address_still_gets_a_network():
+    # a "-" in a flow log's source broke every report of an account (KeyError 'net' in the network series)
+    lab = sg_review.Labeller(demo_sg.build_doc(ACCT, time.time(), 1))
+    got = lab("-")
+    assert (got["cat"], got["group"], got["net"]) == ("internet", "internet", "internet|-")
+    assert sg_review._net_series({"-": {"bins": [0]}}, lab, 1)[0]["sources"] == 1
+
+
 def test_networks_list_each_source_network_with_its_cidr_blocks():
     doc = demo_sg.build_doc(ACCT, time.time(), 30)
     rep = sg_review.build(doc, "1m", "", "", sg_review.parse_names(demo_sg.NAMES))

@@ -1502,8 +1502,8 @@ class Labeller:
             return out
         try:
             n = int(ipaddress.IPv4Address(ip))
-        except ValueError:
-            return {"cat": "internet", "name": str(ip)}
+        except ValueError:  # not an address (a "-" or a blank in a flow log): still a full label
+            return {"cat": "internet", "name": str(ip), "group": "internet", "net": f"internet|{ip}"}
         out = None
         hit = self._narrowest(n)
         if hit:
