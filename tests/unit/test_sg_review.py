@@ -1116,3 +1116,30 @@ def test_the_labeller_finds_the_narrowest_range_as_a_walk_would():
         n = rnd.choice([rnd.randrange(2**32), (10 << 24) + rnd.randrange(1 << 17), (192 << 24) + (168 << 16) + rnd.randrange(1 << 16)])
         walk = next((x for x in lab.nets if x[0] <= n <= x[1]), None)
         assert lab._narrowest(n) == walk
+
+
+def test_coverage_shows_each_days_share_read_and_the_hours_that_failed():
+    from datetime import datetime, timedelta
+
+    now = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+    midnight = datetime.fromtimestamp(now).replace(hour=0)
+    y0, y1 = (midnight - timedelta(days=1)).timestamp(), midnight.timestamp()
+    spans = [
+        ("111122223333", "eu-west-1", y0, y1, "ok"),  # yesterday read in full in one region
+        ("111122223333", "af-south-1", y0, y0 + 6 * 3600, "failed"),  # 6 h failed in the other...
+        ("111122223333", "af-south-1", y0, y0 + 3600, "ok"),  # ...of which 1 h was read since
+        ("111122223333", "eu-west-1", None, None, None),
+        ("999988887777", "eu-west-1", y0, y1, "ok"),
+        ("999988887777", "eu-west-1", y1, sg_review.read_end(now), "ok"),
+        ("not-an-account", "eu-west-1", y0, y1, "ok"),
+    ]
+    got = sg_review.coverage(spans, 2, now)
+    by = {a["account"]: a for a in got["accounts"]}
+    assert set(by) == {"111122223333", "999988887777"}
+    a = by["111122223333"]
+    assert a["regions"] == ["af-south-1", "eu-west-1"]
+    assert a["cells"][0] == round(100 * 25 / 48, 1) and a["failed"][0] == 5.0, "failed hours read since are not gaps"
+    assert a["cells"][1] == 0.0
+    assert by["999988887777"]["cells"] == [100.0, 100.0] and by["999988887777"]["gap_hours"] == 0
+    assert got["accounts"][0]["account"] == "111122223333", "most hours missing first"
+    assert (got["complete"], got["gaps"]) == (1, 1)

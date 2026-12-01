@@ -409,6 +409,16 @@ def review_stamps(schema: str | None = None) -> dict[str, float]:
     return dict(db(schema).execute("SELECT account, updated_at FROM review_accounts"))
 
 
+def slice_spans(since: float, schema: str | None = None) -> list[tuple]:
+    """(account, region, start, end, status) of every flow-log slice read that ends after ``since``, from the
+    light copy (no rows), and (account, region, None, None, None) once for every region ever read: coverage."""
+    d = db(schema)
+    out = [tuple(r) for r in d.execute(
+        "SELECT account, region, s, e, COALESCE(meta->>'st', data->>'st') FROM review_slices WHERE e > ?", (since,))]
+    out += [(a, r, None, None, None) for a, r in d.execute("SELECT DISTINCT account, region FROM review_slices")]
+    return out
+
+
 def review_stamp(account: str, schema: str | None = None) -> float | None:
     row = db(schema).execute("SELECT updated_at FROM review_accounts WHERE account = ?", (account,)).fetchone()
     return row[0] if row else None

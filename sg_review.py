@@ -962,6 +962,69 @@ def stamps() -> dict[str, float]:
     return {a: t for a, t in sg_store.review_stamps().items() if _ACCT_RE.fullmatch(a)}
 
 
+def _span_union(ivs: list) -> list:
+    out: list = []
+    for a, b in sorted(ivs):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _overlap(ivs: list, a: float, b: float) -> float:
+    return sum(max(0, min(e, b) - max(s, a)) for s, e in ivs if s < b and e > a)
+
+
+def coverage(spans: list, days: int, now: float, names: dict | None = None) -> dict:
+    """How much of each of the last ``days`` days (local midnight to midnight, today until the newest hour that
+    can be read) each account's flow logs were read, over every region of it ever read: the share read, and hours
+    a read tried and failed (out of reach, an expired sign-in) that nothing read since. ``spans`` from
+    sg_store.slice_spans. A gap is hours never read, or read and failed."""
+    from datetime import datetime, timedelta
+
+    names = names or {}
+    top = read_end(now)
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    starts = [(today - timedelta(days=i)).timestamp() for i in range(days - 1, -1, -1)]
+    bounds = [(a, min(b, top)) for a, b in zip(starts, [*starts[1:], (today + timedelta(days=1)).timestamp()])]
+    regions: dict = {}
+    good: dict = {}
+    bad: dict = {}
+    for account, region, a, b, st in spans:
+        if not _ACCT_RE.fullmatch(str(account)):
+            continue
+        regions.setdefault(account, set()).add(region)
+        if a is None:
+            continue
+        (bad if st == "failed" else good).setdefault((account, region), []).append((a, b))
+    good = {k: _span_union(v) for k, v in good.items()}
+    rows = []
+    for account in sorted(regions):
+        regs = sorted(regions[account])
+        cells, failed_h, gap_h = [], [], 0.0
+        for a, b in bounds:
+            want = max(0.0, b - a) * len(regs)
+            have = sum(_overlap(good.get((account, r), []), a, b) for r in regs)
+            fail = 0.0
+            for r in regs:
+                f = _span_union(bad.get((account, r), []))
+                if f:
+                    fail += _overlap(f, a, b) - sum(_overlap(good.get((account, r), []), max(s, a), min(e, b))
+                                                    for s, e in f if s < b and e > a)  # fmt: skip
+            cells.append(None if want <= 0 else round(100 * have / want, 1))
+            failed_h.append(round(max(0.0, fail) / 3600, 1))
+            gap_h += max(0.0, want - have) / 3600
+        last = max((iv[-1][1] for r in regs for iv in [good.get((account, r))] if iv), default=None)
+        rows.append({"account": account, "name": names.get(account, ""), "regions": regs, "cells": cells,
+                     "failed": failed_h, "gap_hours": round(gap_h, 1), "last": last})  # fmt: skip
+    rows.sort(key=lambda r: (-r["gap_hours"], r["account"]))
+    return {"days": [datetime.fromtimestamp(a).strftime("%a %d %b") for a, _ in bounds], "starts": [a for a, _ in bounds],
+            "until": top, "accounts": rows,
+            "complete": sum(1 for r in rows if r["gap_hours"] < 0.05),
+            "gaps": sum(1 for r in rows if r["gap_hours"] >= 0.05)}  # fmt: skip
+
+
 def load(account: str, rows: bool = True, within: tuple[float, float] | None = None) -> dict | None:
     """An account's read; ``rows=False`` leaves out the flow-log rows (never save a doc loaded that way), and
     ``within`` (start, end) keeps them only for the slices wholly inside that window (never save that either)."""
@@ -1827,6 +1890,71 @@ def _state_at(now_entries: set, events: list, t: float) -> tuple[set, bool]:
     return state, known
 
 
+def _whole_read(chunks: list, relevant, groups: dict, enis: dict, covers: dict, today: int) -> dict:
+    """What a build takes from every row of the read, whatever its range: the sources seen and when first, the
+    accepted rows summed (one per source, destination, interface, protocol and port, with the first and last moment
+    seen: everything the rules and verdicts take from them), and each source let in with when, on which days and
+    whether today. Worked out once for the six ranges of a page and the eight views of an account: each range went
+    through a year of rows to use a week of them."""
+    seen: set[str] = set()
+    first_seen: dict[str, int] = {}  # source -> start of the earliest slice holding it, any range
+    accepted: dict[tuple, list] = {}
+    act: dict[str, list] = {}  # source -> [first, last, days, today], replies to the account's own connections aside
+    region_first: dict[str, int] = {}
+    cut_regions, pub_cut = set(), 0
+    for c in chunks:
+        region_first[c["r"]] = min(region_first.get(c["r"], c["s"]), c["s"])
+        if c["st"] == "cut":
+            cut_regions.add(c["r"])
+        pub_cut += bool(c.get("pc"))
+        cs, ce = c["s"], c["e"]
+        day = cs // DAY
+        for src, dst, eni, proto, dport, action, flows in c["rows"]:  # millions of rows: each step here counts
+            if not src:
+                continue
+            seen.add(src)
+            fs = first_seen.get(src)
+            if fs is None or cs < fs:
+                first_seen[src] = cs
+            if action != "ACCEPT" or not relevant(eni, src, dst):
+                continue
+            ak = (src, dst, eni, str(proto), dport)
+            x = accepted.get(ak)
+            if x is None:
+                accepted[ak] = [cs, ce, flows]
+            else:
+                if cs < x[0]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
+                    x[0] = cs
+                if ce > x[1]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
+                    x[1] = ce
+                x[2] += flows
+            if dport >= EPHEMERAL and not (
+                    covers[k] if (k := (eni, proto, dport)) in covers
+                    else covers.setdefault(k, _rule_covers(groups, enis.get(eni), proto, dport))):
+                continue  # replies to the account's own connections
+            a = act.get(src)
+            if a is None:
+                a = act[src] = [cs, ce, set(), False]
+            a[2].add(day)
+            if cs < a[0]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
+                a[0] = cs
+            if ce > a[1]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
+                a[1] = ce
+            if not a[3] and cs >= today:
+                a[3] = True
+        for src, *_rest in c.get("pub") or []:
+            if not src:
+                continue
+            seen.add(src)
+            if cs < first_seen.get(src, cs + 1):
+                first_seen[src] = cs
+    return {"seen": seen, "first_seen": first_seen, "act": act, "region_first": region_first,
+            "cut_regions": cut_regions, "pub_cut": pub_cut,
+            "seen_iv": sg_ipintel.merge([(n, n) for n in map(_ip, seen) if n is not None]),
+            # (src, dst, eni, proto, dport, flows, {"s": first, "e": last}): shaped as the rows were, one per key
+            "accepted_rows": [(*k, x[2], {"s": x[0], "e": x[1]}) for k, x in accepted.items()]}  # fmt: skip
+
+
 def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = "", names: list | None = None,
           assets: bool = False, share: dict | None = None) -> dict:
     """One timeline of an account's read. ``share`` (a dict kept by the caller) carries what does not depend on
@@ -1885,8 +2013,6 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
             return any(_in6(dst, p) for p in e.get("prefixes6") or [])
         return any(sg_ipintel.cidr_iv(p) and _in(dst, p) for p in e.get("prefixes") or [])
 
-    seen: set[str] = set()
-    first_seen: dict[str, int] = {}  # source -> start of the earliest slice holding it, any range
     rej: dict[str, dict] = {}
     act: dict[str, dict] = {}
     by_class: dict[str, dict] = {"refused": {}, "active": {}}  # kind -> (class, category) -> bin -> sources
@@ -1915,89 +2041,49 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         if got is None:
             got = use[kind][cat] = set()
         got.add(src)
-    # accepted rows, one per (source, destination, interface, protocol, port) with its flows summed and the first
-    # and last moment seen: everything the rules and the verdicts take from them. A row per slice, a year of them,
-    # held millions of tuples (and every slice) for the whole build.
-    accepted: dict[tuple, list] = {}
+    if "whole" not in share:  # every row of the read, whatever the range: once for all the ranges of one build
+        share["whole"] = _whole_read(chunks, relevant, groups, enis, covers, today)
+    w = share["whole"]
+    seen, first_seen, accepted_rows, region_first = w["seen"], w["first_seen"], w["accepted_rows"], w["region_first"]
+    cut_regions, pub_cut, seen_iv = w["cut_regions"], w["pub_cut"], w["seen_iv"]
+    # each source let in (replies to the account's own connections aside), in the order first let in; what it did
+    # in this range is added below from the slices in view only
+    for src, x in w["act"].items():
+        act[src] = {"bins": set(), "flows": 0, "first": x[0], "last": x[1], "days": x[2], "targets": {}, "today": x[3]}
     egress_seen: dict[str, dict] = {}  # eni -> (proto, port) -> destination -> flows, from `read --egress`
     egress_read = 0
-    region_first: dict[str, int] = {}
-    cut_regions, pub_cut = set(), 0
     for c in chunks:
-        region_first[c["r"]] = min(region_first.get(c["r"], c["s"]), c["s"])
-        if c["st"] == "cut":
-            cut_regions.add(c["r"])
-        pub_cut += bool(c.get("pc"))
-        cs, ce = c["s"], c["e"]
+        cs = c["s"]
         b = (cs - start) // step if cs >= start else None
-        in_view = b is not None and 0 <= b < nbins
-        day = cs // DAY
-        for src, dst, eni, proto, dport, action, flows in c["rows"]:  # millions of rows: each step here counts
-            if not src:
-                continue
-            seen.add(src)
-            fs = first_seen.get(src)
-            if fs is None or cs < fs:
-                first_seen[src] = cs
-            if not relevant(eni, src, dst):
+        if b is None or not 0 <= b < nbins:
+            continue
+        for src, dst, eni, proto, dport, action, flows in c["rows"]:  # each step here counts
+            if not src or not relevant(eni, src, dst):
                 continue
             if action == "ACCEPT":
-                ak = (src, dst, eni, str(proto), dport)
-                x = accepted.get(ak)
-                if x is None:
-                    accepted[ak] = [cs, ce, flows]
-                else:
-                    if cs < x[0]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
-                        x[0] = cs
-                    if ce > x[1]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
-                        x[1] = ce
-                    x[2] += flows
-                if dport >= EPHEMERAL and not (
-                        covers[k] if (k := (eni, proto, dport)) in covers
-                        else covers.setdefault(k, _rule_covers(groups, enis.get(eni), proto, dport))):
+                if dport >= EPHEMERAL and not covers[(eni, proto, dport)]:  # worked out for every row in _whole_read
                     continue  # replies to the account's own connections
-                a = act.get(src)
-                if a is None:  # (setdefault built this dict for every row only to throw it away)
-                    a = act[src] = {"bins": set(), "flows": 0, "first": cs, "last": ce, "days": set(),
-                                    "targets": {}, "today": False}  # fmt: skip
-                a["days"].add(day)
-                if cs < a["first"]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
-                    a["first"] = cs
-                if ce > a["last"]:  # noqa: PLR1730 - a comparison, not a call: millions of rows
-                    a["last"] = ce
-                if not a["today"] and cs >= today:
-                    a["today"] = True
-                if in_view:
-                    a["bins"].add(b)
-                    a["flows"] += flows
-                    k = (eni, str(proto), dport)
-                    a["targets"][k] = a["targets"].get(k, 0) + flows
-                    note_port("active", src, b, proto, dport)
-            elif in_view and dport < EPHEMERAL:
+                a = act[src]
+                a["bins"].add(b)
+                a["flows"] += flows
+                k = (eni, str(proto), dport)
+                a["targets"][k] = a["targets"].get(k, 0) + flows
+                note_port("active", src, b, proto, dport)
+            elif dport < EPHEMERAL:
                 _refused(rej, src, b, c, flows, (eni, str(proto), dport, dst))
                 note_port("refused", src, b, proto, dport)
-        if in_view and "egr" in c:
+        if "egr" in c:
             egress_read += 1
             for src, dst, eni, proto, dport, flows in c["egr"]:
                 if src and dst and eni:
                     d = egress_seen.setdefault(eni, {}).setdefault((str(proto), dport), {})
                     d[dst] = d.get(dst, 0) + flows
         for src, flows, ports, dsts, dst, eni, port, proto in c.get("pub") or []:
-            if not src:
-                continue
-            seen.add(src)
-            if c["s"] < first_seen.get(src, c["s"] + 1):
-                first_seen[src] = c["s"]
-            if in_view and (port < EPHEMERAL or ports > 1):
+            if src and (port < EPHEMERAL or ports > 1):
                 r = _refused(rej, src, b, c, flows, (eni, str(proto), port, dst))
                 r["ports"] = max(r.get("ports", 1), ports)
                 r["dsts"] = max(r.get("dsts", 1), dsts)
                 note_port("refused", src, b, proto, port)
-
-    seen_iv = sg_ipintel.merge([(n, n) for n in map(_ip, seen) if n is not None])
-    # (src, dst, eni, proto, dport, flows, {"s": first, "e": last}): shaped as the rows were, one per key
-    accepted_rows = [(*k, x[2], {"s": x[0], "e": x[1]}) for k, x in accepted.items()]
-    del accepted
 
     # ---- the three series
     def zeros():

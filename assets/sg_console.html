@@ -110,6 +110,9 @@ a.btn { text-decoration: none; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn.primary:hover { background: var(--accent-hover); }
 .btn.danger { color: var(--bad); }
+.cov td.c { padding: 2px; text-align: center; } .cov th.d { font-size: 11px; font-weight: 600; white-space: nowrap; writing-mode: vertical-rl; transform: rotate(180deg); padding: 4px 2px; }
+.cov .sq { display: inline-block; min-width: 30px; padding: 3px 2px; border-radius: 4px; font-size: 11px; font-variant-numeric: tabular-nums; color: #fff; background: var(--bad); }
+.cov .sq.full { background: var(--good); } .cov .sq.most { background: var(--warn); } .cov .sq.none { background: color-mix(in srgb, var(--muted) 35%, transparent); color: var(--ink-2); }
 .btn[disabled] { opacity: .5; cursor: not-allowed; }
 .rule-both { } .rule-want { background: color-mix(in srgb, var(--good) 10%, transparent); } .rule-have { background: color-mix(in srgb, var(--bad) 10%, transparent); }
 .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; border: 1px solid var(--border); background: var(--surface-2); }
@@ -681,6 +684,16 @@ section.nodata .card:not(.empty-state) { display: none; }
       </div>
     </div>
     <div class="grid" id="stats"></div>
+    <div class="card" id="covCard">
+      <div class="card-head"><h3 style="margin:0">Flow log coverage</h3><button class="btn sm" type="button" id="covWhy" aria-expanded="false">Explain</button></div>
+      <p class="muted small" style="margin:6px 0">How much of each day's flow logs has been read, account by account, so gaps are seen before they are trusted. Accounts with the most hours missing come first: look at red and amber squares first, then press <b>Read all</b> above to fill them (a read only reads hours not read yet).</p>
+      <p class="small" id="covHelp" hidden style="margin:6px 0">Each square is one day (midnight to midnight on this computer; today up to the newest quarter hour flow logs can be read). It shows the share of that day read, over every region of the account ever read: <b style="color:var(--good)">green</b> all of it, <b style="color:var(--warn)">amber</b> most of it, <b style="color:var(--bad)">red</b> under half, grey nothing. A <b>!</b> marks hours a read tried and failed (an expired AWS sign-in, the network dropping) that nothing has read since: reading again fills them. Hours never read at all are usually days before the account was first read, or further back than <b>How far back</b>. A region whose flow logs were turned off shows as a gap from then on. Hover a square for the numbers.</p>
+      <div class="tools"><label class="small">Days <select id="covDays"><option value="7">7</option><option value="14" selected>14</option><option value="30">30</option><option value="90">90</option></select></label>
+        <label class="small"><input type="checkbox" id="covGaps" checked> Only accounts with gaps</label>
+        <input id="covFilter" type="search" placeholder="Filter accounts…" aria-label="Filter the coverage accounts">
+        <button class="btn sm" type="button" id="covLoad">Refresh</button><span class="muted small" id="covSum"></span></div>
+      <div class="scroll" id="covOut"><p class="muted small">Loading…</p></div>
+    </div>
     <div class="card scroll"><table><thead><tr><th>Account</th><th>Mode</th><th>Region</th><th>Groups</th><th>Rules</th><th>Assets</th><th title="Rules where AWS differs from what is saved here, usually changed in AWS outside this tool. Open the region to keep what AWS holds, or apply to put it back.">Changed outside tool</th><th>Can apply here?</th><th>Last read from AWS</th><th></th></tr></thead><tbody id="regions"></tbody></table><p class="muted small" id="regionsEmpty" hidden style="margin:10px 0 0"></p></div>
   </section>
 
@@ -1270,6 +1283,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     $("mode").innerHTML = S.approvals ? '<span class="pill" style="--p:var(--good)">two-person approval on</span>' : '<span class="pill" style="--p:var(--bad)">approvals off</span>';
     $("pendingCount").hidden = !S.pending_requests; $("pendingCount").textContent = S.pending_requests;
     drawStopAll();
+    if (Date.now() - (covAt || 0) > 60000) loadCoverage();  // a second's work: at most once a minute
     const allRegions = S.accounts.flatMap((a) => a.regions.map((r) => ({...r, account: a.account, name: a.name, mode: a.mode, reviewed: a.reviewed})))
       // Most relevant first: changes waiting, then most assets, rules, groups; ties by account name and region.
       .sort((x, y) => (y.pending || 0) - (x.pending || 0) || y.assets - x.assets || y.rules - x.rules || y.groups - x.groups
@@ -1511,7 +1525,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     const go = (label) => `<button class="btn primary" id="bGo">${esc(label)}</button>`;
     let h;
     if (!b || ["done", "stopped"].includes(b.status)) {
-      h = `${b ? `<p><span class="pill" style="--p:${b.status === "done" ? "var(--good)" : "var(--warn)"}">${b.status === "done" ? "read" : "stopped"}</span> ${b.accounts} account(s)${b.bytes ? ` · <b>${bytesTxt(b.bytes)} read, about ${money2(b.bytes / 1e9 * (EST ? EST.per_gb : 0.005))} in AWS charges</b>` : ""} · ${k("done")} done${k("failed") ? `, <b style="color:var(--bad)">${k("failed")} failed</b> <button class="btn" data-failed>Show them</button>` : ""}${k("skipped") ? `, ${k("skipped")} skipped (spent under US$${b.min_spend} a month)` : ""}${k("cancelled") ? `, ${k("cancelled")} not read` : ""} · ${(b.bytes / 1e9).toFixed(2)} GB scanned</p><div class="tools"><button class="btn primary" data-show="macro">Risk overview</button><button class="btn primary" data-show="over">Over-provisioning</button></div>` : ""}
+      h = `${b ? `<p><span class="pill" style="--p:${b.status === "done" ? "var(--good)" : "var(--warn)"}">${b.status === "done" ? "read" : "stopped"}</span> ${b.accounts} account(s)${b.bytes ? ` · <b>${bytesTxt(b.bytes)} scanned in AWS (not downloaded), about ${money2(b.bytes / 1e9 * (EST ? EST.per_gb : 0.005))} in AWS charges</b>` : ""} · ${k("done")} done${k("failed") ? `, <b style="color:var(--bad)">${k("failed")} failed</b> <button class="btn" data-failed>Show them</button>` : ""}${k("skipped") ? `, ${k("skipped")} skipped (spent under US$${b.min_spend} a month)` : ""}${k("cancelled") ? `, ${k("cancelled")} not read` : ""} · ${(b.bytes / 1e9).toFixed(2)} GB scanned</p><div class="tools"><button class="btn primary" data-show="macro">Risk overview</button><button class="btn primary" data-show="over">Over-provisioning</button></div>` : ""}
         <div class="tools">${go(`Read all ${n} account${n === 1 ? "" : "s"}`)}</div>${costBox()}<div class="tools"><label class="small">Only accounts spending over US$<input id="bMin" type="number" min="0" step="50" value="${minSpend}" style="width:6em" aria-label="Minimum spend a month in US dollars"> a month</label></div>
         <p class="muted small">Accounts that spent less in the last 30 days are skipped (0 reads every one); their spend comes from Cost Explorer in the management account. Then security groups, then one price for every account's flow logs before anything is spent. 4 accounts are read at a time.</p>`;
     } else if (b.status === "pricing") {
@@ -1525,7 +1539,7 @@ section.nodata .card:not(.empty-state) { display: none; }
         <div class="tools">${go(`Read flow logs for ${b.to_read} accounts (${usd(b.cost)})`)}<button class="btn" id="bStop">Not now</button></div>`;
     } else {
       const pct = b.slices ? Math.round(100 * b.done / b.slices) : 0;
-      h = `<p>${loading(`Reading flow logs: ${b.read} of ${b.to_read} accounts done, ${k("running")} reading now · ${bytesTxt(b.bytes)} read, about ${money2(b.bytes / 1e9 * (EST ? EST.per_gb : 0.005))} of ${money2(b.cost)} spent${eta(b)}`)}</p><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><div class="tools"><button class="btn danger" id="bStop">Stop</button></div>`;
+      h = `<p>${loading(`Reading flow logs: ${b.read} of ${b.to_read} accounts done, ${k("running")} reading now · ${bytesTxt(b.bytes)} scanned in AWS (not downloaded), about ${money2(b.bytes / 1e9 * (EST ? EST.per_gb : 0.005))} of ${money2(b.cost)} spent${eta(b)}`)}</p><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><div class="tools"><button class="btn danger" id="bStop">Stop</button></div>`;
     }
     const NW = S.network || {};
     if (NW.metered) h = `<p class="small"><span class="pill" style="--p:var(--warn)">phone hotspot</span> ${NW.wifi_only ? "<b>Reads wait for Wi-Fi</b> (Settings, Data use). A read running when the Mac moved to the hotspot was stopped." : "Reading can download gigabytes. To wait for Wi-Fi, turn on <b>Read flow logs only on Wi-Fi</b> in Settings, Data use."}</p>` + h;
@@ -2335,6 +2349,34 @@ section.nodata .card:not(.empty-state) { display: none; }
       + (SCHED.waiting === "sign-in" ? ' <span style="color:var(--warn)">A read is due: sign in to AWS and it starts.</span>' : SCHED.waiting ? ` <span class="muted">${esc(SCHED.waiting)}</span>` : "")
       + (runs.length ? `<br>${runs.map((r) => `${esc(r.slot)}: <span class="pill" style="--p:${(ST[r.status] || ST.nothing)[0]}">${esc((ST[r.status] || [0, r.status])[1])}</span>${r.cost != null ? ` ${usd(r.cost)}` : ""}${r.accounts ? `, ${r.accounts} accounts` : ""}${r.why ? ` <span class="muted">${esc(r.why)}</span>` : ""}`).join("<br>")}` : "");
   }
+  // ---- flow log coverage
+  var COV, covAt;  // var, no value: loadState can ask (and set them) before this line has run
+  async function loadCoverage() {
+    covAt = Date.now();
+    try { COV = await api(`/api/coverage?days=${encodeURIComponent($("covDays").value)}`, undefined, true); }
+    catch (e) { $("covOut").innerHTML = `<p class="small" style="color:var(--bad)">${esc(e.message)}</p>`; return; }
+    drawCoverage();
+  }
+  function drawCoverage() {
+    if (!COV) return;
+    const f = $("covFilter").value.trim().toLowerCase(), gapsOnly = $("covGaps").checked;
+    const rows = COV.accounts.filter((a) => (!gapsOnly || a.gap_hours >= 0.05) && (!f || a.account.includes(f) || (a.name || "").toLowerCase().includes(f)));
+    $("covSum").textContent = `${COV.complete} account(s) read completely, ${COV.gaps} with gaps · ${rows.length} shown`;
+    if (!rows.length) { $("covOut").innerHTML = `<p class="muted small">${COV.accounts.length ? "No gaps: every account's flow logs are read for every day shown." : "No flow logs read yet."}</p>`; return; }
+    const cls = (p) => p === null ? "none" : p >= 99.95 ? "full" : p >= 50 ? "most" : p > 0 ? "" : "none";
+    const head = COV.days.map((d) => `<th class="d">${esc(d)}</th>`).join("");
+    const body = rows.slice(0, 400).map((a) => `<tr><td><b>${esc(a.name || a.account)}</b><br><span class="muted small">${esc(a.account)} · ${a.regions.length} region(s)</span></td><td class="num">${a.gap_hours.toLocaleString()} h</td>${a.cells.map((p, i) => {
+      const fh = a.failed[i];
+      const tip = p === null ? "not yet" : `${COV.days[i]}: ${p}% read over ${a.regions.join(", ")}${fh ? `; ${fh} h failed and not read since` : ""}`;
+      return `<td class="c"><span class="sq ${cls(p)}" title="${esc(tip)}">${p === null ? "" : p >= 99.95 ? "100" : Math.floor(p)}${fh ? "!" : ""}</span></td>`;
+    }).join("")}</tr>`).join("");
+    $("covOut").innerHTML = `<table class="cov"><thead><tr><th>Account</th><th class="num" title="Hours of flow logs not read, over all its regions, in the days shown">Missing</th>${head}</tr></thead><tbody>${body}</tbody></table>${rows.length > 400 ? `<p class="muted small">The first 400 of ${rows.length}: filter to see the rest.</p>` : ""}`;
+  }
+  $("covWhy").addEventListener("click", () => { const h = $("covHelp"); h.hidden = !h.hidden; $("covWhy").setAttribute("aria-expanded", String(!h.hidden)); });
+  $("covDays").addEventListener("change", loadCoverage);
+  $("covLoad").addEventListener("click", loadCoverage);
+  $("covGaps").addEventListener("change", drawCoverage);
+  $("covFilter").addEventListener("input", () => { clearTimeout(drawCoverage.t); drawCoverage.t = setTimeout(drawCoverage, 150); });
   $("schedWhy").addEventListener("click", () => { const h = $("schedHelp"); h.hidden = !h.hidden; $("schedWhy").setAttribute("aria-expanded", String(!h.hidden)); });
   $("schedAdd").addEventListener("click", () => { $("schedTimes").insertAdjacentHTML("beforeend", schedTimeHtml("20:00")); });
   $("schedTimes").addEventListener("click", (ev) => { const b = ev.target.closest("[data-schedrm]"); if (b) b.parentElement.remove(); });

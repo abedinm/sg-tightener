@@ -682,6 +682,21 @@ class Console:
         return {**sg_store.server_status(), "starting": bool(self._db_start and self._db_start["running"]),
                 "steps": list((self._db_start or {}).get("steps") or []), "error": (self._db_start or {}).get("error", "")}
 
+    def coverage(self, days: int = 14) -> dict:
+        """Flow-log coverage: for every account read, the share of each of the last ``days`` days read, and the
+        hours that failed. From the slices' light copies: a second for every account."""
+        import sg_review
+        import sg_store
+
+        days = max(1, min(int(days), 90))
+        now = time.time()
+        st = self.store()
+        try:
+            names = st.account_names()
+        finally:
+            st.close()
+        return sg_review.coverage(sg_store.slice_spans(now - (days + 1) * 86400), days, now, names)
+
     def db_metrics(self) -> dict:
         """The Settings tab's figures: the database (size, rows and storage of each table, connections, cache),
         its container (CPU, memory, disk) when it runs on this computer, and the console's own process."""
@@ -3613,6 +3628,8 @@ def make_handler(console: Console, token: str, port: int):
                     return self._page(console.review(_need(q, "account"), token))
                 if url.path == "/api/database":
                     return self._json(200, console.database())
+                if url.path == "/api/coverage":
+                    return self._json(200, console.coverage(int(q.get("days") or 14)))
                 if url.path == "/api/db-metrics":
                     return self._json(200, console.db_metrics())
                 if url.path == "/api/state":
