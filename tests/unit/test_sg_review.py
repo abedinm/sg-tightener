@@ -1143,3 +1143,30 @@ def test_coverage_shows_each_days_share_read_and_the_hours_that_failed():
     assert by["999988887777"]["cells"] == [100.0, 100.0] and by["999988887777"]["gap_hours"] == 0
     assert got["accounts"][0]["account"] == "111122223333", "most hours missing first"
     assert (got["complete"], got["gaps"]) == (1, 1)
+
+
+def test_two_formats_in_one_log_group_each_read_only_their_own_lines():
+    import re
+
+    a = sg_flows.DEFAULT_FORMAT
+    b = ("${account-id} ${interface-id} ${pkt-srcaddr} ${srcport} ${pkt-dstaddr} ${dstport} ${tcp-flags} ${log-status} "
+         "${protocol} ${packets} ${bytes} ${action} ${flow-direction} ${traffic-path} ${start} ${end}")
+    snap = {"flow_logs": [{"dest": "cloud-watch-logs", "group": "g", "status": "ACTIVE", "format": a},
+                          {"dest": "cloud-watch-logs", "group": "g", "status": "ACTIVE", "format": b},
+                          {"dest": "cloud-watch-logs", "group": "h", "status": "ACTIVE", "format": a}]}
+    qs = sg_flows.query_sets(snap)
+    assert all(q.get("strict") for q in qs), "a format sharing a log group is filtered to its own lines"
+    assert sg_flows.detail_query(a, [], strict=True).startswith("filter @message like /^")
+    assert not sg_flows.detail_query(a, []).startswith("filter"), "a log group with one format is read as before"
+    line_a = "2 123456789012 eni-0abc 10.0.0.1 10.0.0.2 443 51000 6 3 120 1700000000 1700000060 REJECT OK"
+    line_b = "123456789012 eni-0abc 10.0.0.1 51000 10.0.0.2 443 2 OK 6 3 120 REJECT ingress 1 1700000000 1700000060"
+    rx = lambda f: re.compile(sg_flows.shape_filter(f)[len("filter @message like /"):-1])  # noqa: E731
+    assert rx(a).match(line_a) and not rx(a).match(line_b)
+    assert rx(b).match(line_b) and not rx(b).match(line_a)
+
+
+def test_rows_misparsed_from_the_other_format_are_dropped_on_load():
+    doc = {"chunks": [{"rows": [["51000", "10.0.0.2", "10.0.0.1", "OK", 2, "ingress", 5],
+                                ["10.0.0.1", "10.0.0.2", "eni-0abc", "6", 443, "REJECT", 3]]}]}
+    assert sg_flows.drop_misparsed(doc) == 1
+    assert doc["chunks"][0]["rows"] == [["10.0.0.1", "10.0.0.2", "eni-0abc", "6", 443, "REJECT", 3]]

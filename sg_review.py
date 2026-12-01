@@ -300,7 +300,30 @@ def _in_any(field: str, cidrs: list[str]) -> str:
     return "(" + " or ".join(f'isIpv{6 if ":" in c else 4}InSubnet({field}, "{c}")' for c in cidrs) + ")"
 
 
-def _base(log_format: str | None, vpc_ranges: list[str]) -> tuple[str, str, str, bool] | None:
+# The shape of each flow-log field, for telling formats apart when two flow logs with different formats write to
+# one log group: a parse with fewer fields than a line has still matches (its last field takes the rest), so a
+# line in the other format was read with every field shifted (a port as the source address, "OK" as the protocol)
+_SHAPE = {"version": r"\d{1,2}", "account_id": r"(\d{12}|-)", "interface_id": r"(eni-[0-9a-f]+|-)",
+          "srcaddr": r"([0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*|-)", "dstaddr": r"([0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*|-)",
+          "pkt_srcaddr": r"([0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*|-)", "pkt_dstaddr": r"([0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*|-)",
+          "srcport": r"(\d+|-)", "dstport": r"(\d+|-)", "protocol": r"(\d+|-)", "packets": r"(\d+|-)", "bytes": r"(\d+|-)",
+          "start": r"(\d+|-)", "end": r"(\d+|-)", "tcp_flags": r"(\d+|-)", "action": r"(ACCEPT|REJECT|-)",
+          "log_status": r"(OK|NODATA|SKIPDATA|-)", "flow_direction": r"(ingress|egress|-)"}
+
+
+def shape_filter(log_format: str | None) -> str:
+    """A Logs Insights filter keeping only the lines written in this format: every field the right shape, and
+    exactly as many fields as the format has."""
+    return "filter @message like /^" + " ".join(_SHAPE.get(f, r"\S+") for f in fields_of(log_format)) + "$/"
+
+
+def _parse_head(log_format: str | None, strict: bool = False) -> str:
+    fields = fields_of(log_format)
+    head = f'parse @message "{" ".join("*" for _ in fields)}" as {", ".join("f_" + f for f in fields)}'
+    return f"{shape_filter(log_format)} | {head}" if strict else head
+
+
+def _base(log_format: str | None, vpc_ranges: list[str], strict: bool = False) -> tuple[str, str, str, bool] | None:
     """The parse and the inbound filter for a format: (query head, source field, target field, filtered by
     direction). Inbound is the flow-direction field when the format has it, else a target inside the
     account's VPCs (the report drops the interface's own outbound records)."""
@@ -309,7 +332,7 @@ def _base(log_format: str | None, vpc_ranges: list[str]) -> tuple[str, str, str,
         return None
     src = "f_pkt_srcaddr" if "pkt_srcaddr" in fields else "f_srcaddr"
     dst = "f_pkt_dstaddr" if "pkt_dstaddr" in fields else "f_dstaddr"
-    head = f'parse @message "{" ".join("*" for _ in fields)}" as {", ".join("f_" + f for f in fields)}'
+    head = _parse_head(log_format, strict)
     head += f' | filter {src} != "-" and {dst} != "-"'
     by_dir = "flow_direction" in fields
     if by_dir:
@@ -377,11 +400,11 @@ def fold_replies(doc: dict) -> int:
     return dropped
 
 
-def detail_query(log_format: str | None, vpc_ranges: list[str], fold: bool | str = True) -> str | None:
+def detail_query(log_format: str | None, vpc_ranges: list[str], fold: bool | str = True, strict: bool = False) -> str | None:
     """Accepted inbound connections, and refused ones from private addresses, by source, target, interface,
     protocol, port and action. ``fold`` True: replies and ports from EPHEMERAL up folded into one; "high": only
     ports from EPHEMERAL up; False: every port."""
-    b = _base(log_format, vpc_ranges)
+    b = _base(log_format, vpc_ranges, strict)
     if not b:
         return None
     head, src, dst, by_dir = b
@@ -411,10 +434,10 @@ def detail_query(log_format: str | None, vpc_ranges: list[str], fold: bool | str
     )
 
 
-def public_query(log_format: str | None, vpc_ranges: list[str]) -> str | None:
+def public_query(log_format: str | None, vpc_ranges: list[str], strict: bool = False) -> str | None:
     """Refused inbound connections from internet addresses, one row per source: how many, on how many ports
     and targets, and the last target, interface, port and protocol (exact when there was only one)."""
-    b = _base(log_format, vpc_ranges)
+    b = _base(log_format, vpc_ranges, strict)
     if not b:
         return None
     head, src, dst, _ = b
@@ -426,7 +449,7 @@ def public_query(log_format: str | None, vpc_ranges: list[str]) -> str | None:
     )
 
 
-def egress_query(log_format: str | None, vpc_ranges: list[str]) -> str | None:
+def egress_query(log_format: str | None, vpc_ranges: list[str], strict: bool = False) -> str | None:
     """Accepted outbound connections from the account's interfaces, by source, target, interface, protocol and
     port. Only with `read --egress`: it is a third query per slice. Ports from EPHEMERAL up are left out (they are
     replies to inbound connections when the format has no flow direction)."""
@@ -435,7 +458,7 @@ def egress_query(log_format: str | None, vpc_ranges: list[str]) -> str | None:
         return None
     src = "f_pkt_srcaddr" if "pkt_srcaddr" in fields else "f_srcaddr"
     dst = "f_pkt_dstaddr" if "pkt_dstaddr" in fields else "f_dstaddr"
-    head = f'parse @message "{" ".join("*" for _ in fields)}" as {", ".join("f_" + f for f in fields)}'
+    head = _parse_head(log_format, strict)
     head += f' | filter {src} != "-" and {dst} != "-" and f_action = "ACCEPT" and f_dstport < {EPHEMERAL}'
     if "flow_direction" in fields:
         head += ' and f_flow_direction = "egress"'
@@ -1033,7 +1056,22 @@ def load(account: str, rows: bool = True, within: tuple[float, float] | None = N
         doc = sg_store.review_load(_check(account), doc_schema=SCHEMA, rows=True)
     if doc and rows:
         fold_replies(doc)  # saved with the account's next read; `sg_review.py fold-replies` saves every account now
+        drop_misparsed(doc)
     return doc
+
+
+def drop_misparsed(doc: dict) -> int:
+    """Rows read before shape_filter from a log group two flow-log formats write to: a line in the other format
+    parsed with every field shifted, giving a port as the source, "OK" as the protocol and the flow direction as
+    the action. An action that is neither ACCEPT nor REJECT is only ever one of those. Returns the rows dropped."""
+    dropped = 0
+    for c in doc.get("chunks") or []:
+        rows = c.get("rows")
+        if rows and any(r[5] not in ("ACCEPT", "REJECT") for r in rows):
+            keep = [r for r in rows if r[5] in ("ACCEPT", "REJECT")]
+            dropped += len(rows) - len(keep)
+            c["rows"] = keep
+    return dropped
 
 
 def load_for_read(account: str) -> dict | None:
@@ -1177,7 +1215,9 @@ def query_sets(snap: dict, account: str = "") -> list[dict]:
             and readable(f["format"])
         ):
             by_fmt.setdefault(f["format"], set()).add(f["group"])  # fmt: skip
-    return ([{"format": k, "groups": sorted(v)} for k, v in sorted(by_fmt.items())]
+    # a log group two formats write to: each query keeps only its own format's lines (shape_filter)
+    shared = {g for k, v in by_fmt.items() for g in v if sum(g in w for w in by_fmt.values()) > 1}
+    return ([{"format": k, "groups": sorted(v), **({"strict": True} if v & shared else {})} for k, v in sorted(by_fmt.items())]
             + [{"format": k, "s3": account, "since": v} for k, v in sorted(s3.items())])
 
 
@@ -1214,7 +1254,7 @@ def read_chunk(logs, region: str, s: int, e: int, qsets: list, vpcs: list, cance
             if q.get("s3"):
                 rs, b, status = _athena(q, region, vpcs, s, e, cancelled, fold=fold)
             else:
-                query = detail_query(q["format"], vpcs, fold=fold)
+                query = detail_query(q["format"], vpcs, fold=fold, strict=bool(q.get("strict")))
                 rs, b, status = run_query(logs, q["groups"], query, s, e, cancelled=cancelled)
             nbytes += b
             if rs is not None or status in ("Cancelled", "Timeout"):
@@ -1261,7 +1301,7 @@ def read_chunk(logs, region: str, s: int, e: int, qsets: list, vpcs: list, cance
         rows += kept
         pub_cut = pub_cut or len(rs) >= ROWS
         pub += refused
-        eq = (egress_query(q["format"], vpcs) if not q.get("s3") else "s3") if egress else None
+        eq = (egress_query(q["format"], vpcs, strict=bool(q.get("strict"))) if not q.get("s3") else "s3") if egress else None
         if eq:
             es, b, status = (_athena(q, region, vpcs, s, e, cancelled, egress=True) if q.get("s3")
                              else run_query(logs, q["groups"], eq, s, e, cancelled=cancelled))  # fmt: skip
