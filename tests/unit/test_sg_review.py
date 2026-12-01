@@ -1170,3 +1170,21 @@ def test_rows_misparsed_from_the_other_format_are_dropped_on_load():
                                 ["10.0.0.1", "10.0.0.2", "eni-0abc", "6", 443, "REJECT", 3]]}]}
     assert sg_flows.drop_misparsed(doc) == 1
     assert doc["chunks"][0]["rows"] == [["10.0.0.1", "10.0.0.2", "eni-0abc", "6", 443, "REJECT", 3]]
+
+
+def test_how_the_internet_reaches_an_interface_igw_tgw_or_nat():
+    snap = {"routes": {"read": True, "main": {}, "subnets": {
+        "s-igw": {"igw4": True, "via4": "igw"}, "s-tgw": {"igw4": False, "via4": "tgw"},
+        "s-nat": {"igw4": False, "via4": "nat"}, "s-old": {"igw4": False}}}}
+    e = lambda sub, pub="", kind="EC2 instance": {"subnet": sub, "public": pub, "kind": kind}  # noqa: E731
+    assert sg_flows.reach_of(snap, e("s-igw", "1.2.3.4")) == "igw"
+    assert sg_flows.reach_of(snap, e("s-igw", "1.2.3.4", "load balancer")) == "lb"
+    assert sg_flows.reach_of(snap, e("s-tgw")) == "tgw"
+    assert sg_flows.reach_of(snap, e("s-nat")) == "nat"
+    assert sg_flows.reach_of(snap, e("s-tgw", "1.2.3.4")) == "public-no-igw"
+    assert sg_flows.reach_of(snap, e("s-old")) == "unknown", "a snapshot without default routes is not guessed"
+    assert sg_flows.exposure(snap, e("s-tgw"), "8.8.8.8").startswith("TGW")
+    assert sg_flows.exposure(snap, e("s-tgw"), "10.0.0.1") == "", "only internet sources"
+    assert sg_flows._route_via({"NatGatewayId": "nat-1"}) == "nat"
+    assert sg_flows._route_via({"TransitGatewayId": "tgw-1"}) == "tgw"
+    assert sg_flows._route_via({"GatewayId": "igw-1"}) == "igw"

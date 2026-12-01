@@ -88,7 +88,25 @@ READ_PROC_GATE = threading.BoundedSemaphore(READ_PROC_MAX)
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
 # A report kind whose rows changed shape since REPORT_CACHE_VERSION: only that kind is rebuilt (a single global bump
 # rebuilt every report of every account at once). 9: own interfaces carry launch time, image and VPC.
-KIND_VERSIONS = {"seen": 9, "macro": 12}  # macro 9: connection resets; 10: outbound rules by class; 12: remediated series
+KIND_VERSIONS = {"seen": 9, "macro": 13, "refused": 10}  # refused 10: how an internet source reached each target; macro 13: open ports and how the internet reaches them; macro 9: connection resets; 10: outbound rules by class; 12: remediated series
+
+
+def _approve_scan(r: dict, scanners: dict) -> dict:
+    """A refused row whose internal source belongs to an approved scanner account: Approved scanner (info) in
+    place of Internal scan (critical). The source's account is its own, or every account its range is in."""
+    if not scanners or not r.get("internal"):
+        return r
+    owns = [r["src_account"]] if r.get("src_account") else list(r.get("src_accounts") or [])
+    if not owns or not all(a in scanners for a in owns):
+        return r
+    note = (scanners.get(owns[0]) or {}).get("note") or ""
+    out = {**r, "approved_scanner": True}
+    if r.get("key") == "internal-scan":
+        out.update(sev="info", verdict="Approved scanner", was_sev=r.get("sev"),
+                   reason=f"Its account is on the approved scanners list{f' ({note})' if note else ''}: scanning from it is "
+                          "expected. " + (r.get("reason") or ""),
+                   action="None, while the scan comes from the approved scanner. Take the account off the list if it should not scan.")
+    return out
 
 
 def _kind_version(kind: str) -> int:
@@ -1763,6 +1781,8 @@ class Console:
                 continue
             rows += got["rows"]
             accounts.append({**got["account"], "trend": got.get("trend")})
+        scanners = self.scanners()
+        rows = [_approve_scan(r, scanners) for r in rows]
         rows.sort(key=lambda x: (sg_review.SEV_RANK.get(x["sev"], 9), -x["flows"]))
         types = {k: n for k, (n, _) in sg_review.SOURCE_TYPES.items()}
         with self._report_lock:
@@ -1771,7 +1791,38 @@ class Console:
         return {"range": range_key, "rows": rows, "accounts": accounts, "types": types, "no_flow_logs_read": len(unread),
                 "building": building, "old": old, "build": self.build_status("refused", range_key),
                 "gnames": self._group_names({a["account"] for a in accounts}),
-                "owners": self._owner_names({a["account"] for a in accounts})}
+                "owners": self._owner_names({a["account"] for a in accounts}), "scanners": scanners}
+
+    # ------------------------------------------------------------------ accounts whose hosts scan on purpose
+    def scanners(self) -> dict:
+        """{account: {"note", "by", "at"}}: accounts approved to scan (a security team's scanner, a vulnerability
+        scanner). Their hosts' internal scans are shown as Approved scanner (info), not Internal scan (critical)."""
+        st = self.store()
+        try:
+            got = st.meta_get("scanner_accounts", {}) or {}
+        finally:
+            st.close()
+        return got if isinstance(got, dict) else {}
+
+    def set_scanner(self, body: dict) -> dict:
+        """Add an account to the approved scanners ({account, note}) or take it off ({account, on: false})."""
+        account = str(body.get("account") or "").strip()
+        if not re.fullmatch(r"\d{12}", account):
+            raise ConsoleError(400, "account is a 12-digit AWS account id")
+        st = self.store()
+        try:
+            with st:
+                got = st.meta_get("scanner_accounts", {}) or {}
+                if body.get("on", True):
+                    got[account] = {"note": str(body.get("note") or "")[:200], "at": time.time()}
+                else:
+                    got.pop(account, None)
+                st.meta_set("scanner_accounts", got)
+        finally:
+            st.close()
+        self._report_gen += 1  # pages asking again get the verdicts with the list applied
+        LOG.info("approved scanners: %s %s", "added" if body.get("on", True) else "removed", account)
+        return {"scanners": got}
 
     def _owner_names(self, accounts: set) -> dict:
         """{account: its owner, the most junior person its tags name}, from the tags looked up for the risk charts
@@ -3757,7 +3808,7 @@ def make_handler(console: Console, token: str, port: int):
                      "/api/read/confirm": console.read_confirm, "/api/read/stop": console.read_stop,
                      "/api/read/all": console.read_all, "/api/read/all/confirm": console.read_all_confirm, "/api/schedule": console.set_schedule,
                      "/api/reports/retry": console.reports_retry, "/api/tighten": console.set_tighten_prefs,
-                     "/api/settings": console.set_settings, "/api/backup": console.backup_now, "/api/dsn-test": console.test_dsn,
+                     "/api/settings": console.set_settings, "/api/scanners": console.set_scanner, "/api/backup": console.backup_now, "/api/dsn-test": console.test_dsn,
                      "/api/read/all/stop": console.read_all_stop, "/api/keys/use": console.keys_use,
                      "/api/stop_all": console.stop_all,
                      "/api/autostart": console.autostart, "/api/athena": console.set_athena,
@@ -3814,7 +3865,7 @@ ACTION_NAMES = {
     "/api/read": "read one account", "/api/read/confirm": "confirmed a read", "/api/read/stop": "stopped a read",
     "/api/read/all": "read many accounts", "/api/read/all/confirm": "confirmed reading many accounts",
     "/api/read/all/stop": "stopped reading many accounts", "/api/stop_all": "stopped everything", "/api/schedule": "changed the scheduled read",
-    "/api/reports/retry": "retried reports", "/api/settings": "changed settings", "/api/backup": "backed up the database",
+    "/api/reports/retry": "retried reports", "/api/settings": "changed settings", "/api/scanners": "changed the approved scanners", "/api/backup": "backed up the database",
     "/api/dsn-test": "tested a database connection", "/api/keys/use": "signed in with keys on this computer",
     "/api/autostart": "switched Always running", "/api/athena": "changed flow logs in S3 (Athena)", "/api/database/start": "started the database",
 }  # fmt: skip

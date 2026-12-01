@@ -801,7 +801,7 @@ def test_report_builds_are_throttled_and_one_kind_rebuilds_alone():
     """Eight workers, two builds at once, and a global version bump swapped a 32 GB Mac to a standstill."""
     import sg_console
     assert 1 <= sg_console.REPORT_PROCS <= 4 and sg_console.REPORT_GATE._value == 1
-    assert sg_console._kind_version("refused") == sg_console.REPORT_CACHE_VERSION
+    assert sg_console._kind_version("refused") >= sg_console.REPORT_CACHE_VERSION  # one kind bumped alone
     assert sg_console._kind_version("seen") >= sg_console.REPORT_CACHE_VERSION
 
 
@@ -912,3 +912,16 @@ def test_a_polled_report_is_made_again_only_when_what_it_shows_moved(tmp_path, m
     c._report_gen += 1  # rows written
     c.report_answer("/api/refused", "24h", make)
     assert len(made) == 2
+
+
+def test_an_approved_scanner_accounts_internal_scans_are_info_not_critical():
+    import sg_console
+    row = {"internal": True, "src_account": "111122223333", "key": "internal-scan", "sev": "critical",
+           "verdict": "Internal scan", "reason": "tried 26 ports"}
+    got = sg_console._approve_scan(row, {"111122223333": {"note": "Qualys"}})
+    assert got["sev"] == "info" and got["verdict"] == "Approved scanner" and got["approved_scanner"]
+    assert "Qualys" in got["reason"] and got["was_sev"] == "critical"
+    assert sg_console._approve_scan(row, {"999988887777": {}})["sev"] == "critical"
+    shared = {**row, "src_account": "", "src_accounts": ["111122223333", "999988887777"]}
+    assert sg_console._approve_scan(shared, {"111122223333": {}})["sev"] == "critical", "every account of a shared range"
+    assert sg_console._approve_scan({**row, "internal": False}, {"111122223333": {}})["sev"] == "critical"

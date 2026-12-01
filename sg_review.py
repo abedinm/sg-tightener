@@ -550,6 +550,26 @@ def _rule(perm: dict) -> dict:
     }
 
 
+def _route_via(r: dict) -> str:
+    """What a route sends its traffic to: igw, eigw, nat, tgw, vgw, pcx or appliance (an interface or endpoint)."""
+    gw = r.get("GatewayId") or ""
+    if gw.startswith("igw-"):
+        return "igw"
+    if gw.startswith("vgw-"):
+        return "vgw"
+    if r.get("EgressOnlyInternetGatewayId"):
+        return "eigw"
+    if r.get("NatGatewayId"):
+        return "nat"
+    if r.get("TransitGatewayId"):
+        return "tgw"
+    if r.get("VpcPeeringConnectionId"):
+        return "pcx"
+    if gw.startswith("vpce-") or r.get("NetworkInterfaceId") or r.get("InstanceId"):
+        return "appliance"
+    return "other" if (gw or r.get("CarrierGatewayId") or r.get("LocalGatewayId")) else ""
+
+
 def _internet_routes(ec2, errors: list) -> dict:
     """Which subnets route the internet to an internet gateway: {"subnets": {id: {...}}, "main": {vpc: {...}}},
     each {"igw4": bool, "igw6": bool, "table": id}. Subnets with no table of their own use their VPC's main one."""
@@ -561,13 +581,21 @@ def _internet_routes(ec2, errors: list) -> dict:
         return {"subnets": {}, "main": {}, "read": False}
     for t in tables:
         igw4 = igw6 = False
+        via4 = via6 = ""
         for r in t.get("Routes") or []:
+            if r.get("State", "active") != "active":
+                continue
             gw = r.get("GatewayId") or ""
-            if not gw.startswith("igw-") or r.get("State", "active") != "active":
+            if r.get("DestinationCidrBlock") == "0.0.0.0/0":
+                via4 = _route_via(r)
+            if r.get("DestinationIpv6CidrBlock") == "::/0":
+                via6 = _route_via(r)
+            if not gw.startswith("igw-"):
                 continue
             igw4 = igw4 or r.get("DestinationCidrBlock") == "0.0.0.0/0"
             igw6 = igw6 or r.get("DestinationIpv6CidrBlock") == "::/0"
-        row = {"igw4": igw4, "igw6": igw6, "table": t.get("RouteTableId", "")}
+        # via: where the default route goes (igw, nat, tgw, vgw, pcx, eigw, appliance), for how a host is reached
+        row = {"igw4": igw4, "igw6": igw6, "via4": via4, "via6": via6, "table": t.get("RouteTableId", "")}
         for a in t.get("Associations") or []:
             if a.get("Main"):
                 out["main"][t.get("VpcId", "")] = row
@@ -1067,8 +1095,10 @@ def drop_misparsed(doc: dict) -> int:
     dropped = 0
     for c in doc.get("chunks") or []:
         rows = c.get("rows")
-        if rows and any(r[5] not in ("ACCEPT", "REJECT") for r in rows):
-            keep = [r for r in rows if r[5] in ("ACCEPT", "REJECT")]
+        bad = [i for i, r in enumerate(rows or []) if len(r) > 5 and r[5] not in ("ACCEPT", "REJECT")]
+        if bad:
+            drop = set(bad)
+            keep = [r for i, r in enumerate(rows) if i not in drop]
             dropped += len(rows) - len(keep)
             c["rows"] = keep
     return dropped
@@ -2240,6 +2270,13 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     if "rules" not in share:  # the whole read, whatever the range (fit_model changes the rules in place: once)
         share["rules"] = _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_first, cut_regions, end)
         share["fit"] = fit_model(share["rules"], lab)
+        memo: dict = {}
+        for r in share["rules"]:  # how the internet reaches each open rule's interfaces (IGW, TGW, NAT...)
+            if r.get("source") in OPEN_SOURCES:
+                k = (r.get("group"), bool(r.get("v6")))
+                if k not in memo:
+                    memo[k] = group_reach(snaps, enis, (groups.get(k[0]) or {}).get("enis") or [], k[1])
+                r["reach"] = memo[k]
     rules, fit = share["rules"], share["fit"]
     open_rules = [r for r in rules if r["status"] == "open"]
     asset_rows = _asset_rows(asset_enis, asset_over, enis, groups, snaps, rules, logged_ids) if assets else None
@@ -2305,7 +2342,8 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                             "kind": e.get("kind", "deleted interface"), "groups": e.get("groups", []),
                             "region": e.get("region", ""), "vpc": e.get("vpc", ""), "subnet": e.get("subnet", ""),
                             "desc": e.get("desc", ""), "public": e.get("public", ""), "pc": port_class(proto, port),
-                            "by": _refused_by(src, e, groups, snaps, proto, port)})  # fmt: skip
+                            "by": _refused_by(src, e, groups, snaps, proto, port),
+                            "exposure": exposure(snaps.get(e.get("region", ""), {}), e, src)})  # fmt: skip
         row.update(targets=targets, ports=_n_ports(r), dsts=_n_dsts(r))
         # port-and-address pairs tried: each port on each of our addresses is one try (at least the distinct ports
         # or addresses where the read only counted them)
@@ -3349,6 +3387,49 @@ def _route(snap: dict, eni: dict) -> dict | None:
     return (routes.get("subnets") or {}).get(eni.get("subnet", "")) or (routes.get("main") or {}).get(eni.get("vpc", ""))
 
 
+REACH = {  # how an interface is reached from the internet, worst first: (short name, what it means)
+    "igw": ("IGW", "public IP and a route to an internet gateway: anyone on the internet can connect"),
+    "lb": ("IGW, load balancer", "an internet-facing load balancer: anyone on the internet can connect through it"),
+    "public-no-igw": ("public IP, no IGW route", "a public IP, but its subnet's default route is not an internet gateway"),
+    "tgw": ("TGW", "no public IP; the default route is a Transit Gateway: reached only from what it routes in "
+                   "(other VPCs, a VPN or Direct Connect, a shared ingress or inspection VPC)"),
+    "vgw": ("VPN gateway", "no public IP; the default route is a VPN gateway: reached from the networks behind it"),
+    "appliance": ("firewall appliance", "no public IP; the default route is a firewall or appliance"),
+    "pcx": ("VPC peering", "no public IP; the default route is a VPC peering connection"),
+    "nat": ("NGW (outbound only)", "no public IP; the default route is a NAT gateway, which only lets connections "
+                                   "out: the internet cannot start one in"),
+    "none": ("no internet path", "no public IP and no default route: not reachable from the internet"),
+    "unknown": ("not known", "the route tables were not read"),
+}
+
+
+def reach_of(snap: dict, eni: dict, v6: bool = False) -> str:
+    """How the internet reaches one interface: a REACH key."""
+    r = _route(snap or {}, eni)
+    pub = bool(eni.get("ipv6")) if v6 else bool(eni.get("public"))
+    if r is None:
+        return "unknown"
+    via = r.get("via6" if v6 else "via4") or ("igw" if r.get("igw6" if v6 else "igw4") else "")
+    if pub and via == "igw":
+        kind = (eni.get("kind") or "").lower()
+        return "lb" if "load balancer" in kind or (eni.get("desc") or "").startswith("ELB ") else "igw"
+    if pub:
+        return "public-no-igw"
+    if ("via6" if v6 else "via4") not in r:  # a snapshot from before default routes were kept: read it again
+        return "unknown"
+    return {"tgw": "tgw", "vgw": "vgw", "appliance": "appliance", "pcx": "pcx", "nat": "nat", "eigw": "nat"}.get(via, "none")
+
+
+def group_reach(snaps: dict, enis: dict, eni_ids, v6: bool = False) -> dict:
+    """{REACH key: [interface ids]} for a group's interfaces."""
+    out: dict = {}
+    for eid in eni_ids:
+        e = enis.get(eid)
+        if e:
+            out.setdefault(reach_of(snaps.get(e.get("region", ""), {}), e, v6), []).append(eid)
+    return out
+
+
 def internet_path(snap: dict, eni: dict, rule: dict, v6: bool = False) -> tuple[bool | None, str]:
     """Whether the internet can reach `eni` on `rule`'s first port: a public address, a route to an internet
     gateway, and a network ACL that lets it in. (None, why) when that cannot be told."""
@@ -3646,6 +3727,21 @@ def _egress_items(region, gid, g, mine, enis, groups, egress_seen, lab) -> list[
         "(month-end jobs, backups).", region, gname, cli, group=gid,
         extra={"fit": [{"proto": str(p), "port": port, "cidrs": c, "note": note} for p, port, c, note in rules]}))
     return out
+
+
+def exposure(snap: dict, e: dict, src: str) -> str:
+    """How traffic from an internet address reached this interface (REACH): IGW, a load balancer, TGW, NGW...
+    Blank for a private source."""
+    if not e or not _is_public(src):
+        return ""
+    v6 = is_v6(src)
+    k = reach_of(snap or {}, e, v6)
+    short, what = REACH[k]
+    pub = (e.get("ipv6") or [""])[0] if v6 else e.get("public", "")
+    if k in ("nat", "none"):  # refused here all the same: it came by a path that keeps the internet address
+        what += ("; it still arrived, so by a Transit Gateway, VPN, Direct Connect, peering, or a proxy or "
+                 "firewall that keeps the internet address")
+    return f"{short}{f' ({pub})' if pub else ''}: {what}"
 
 
 def _refused_by(src: str, e: dict, groups: dict, snaps: dict, proto: str, port: int) -> str:
@@ -5108,7 +5204,7 @@ def refused_rows(account: str, name: str, rep: dict, limit: int = ORG_REFUSED) -
                     # the account the source address belongs to (one of ours), so self-to-self and cross-account show
                     "src_account": r.get("account", ""), "src_accounts": r.get("accounts", []), "sev": v.get("sev", "info"), "verdict": v.get("label", ""),
                     "reason": v.get("reason", ""), "region": t.get("region", ""), "eni": t.get("eni", ""),
-                    "kind": t.get("kind", ""), "dst": t.get("dst", ""), "proto": t.get("proto", ""),
+                    "kind": t.get("kind", ""), "dst": t.get("dst", ""), "proto": t.get("proto", ""), "exposure": t.get("exposure", ""),
                     "port": t.get("port"), "port_class": pc.get("name", ""), "risky": bool(pc.get("risky")),
                     "groups": t.get("groups", []), "first_ever": r.get("first_ever"),
                     "seen_before": bool(r.get("seen_before")), "new": bool(r.get("new")),
@@ -5128,7 +5224,7 @@ def refused_rows(account: str, name: str, rep: dict, limit: int = ORG_REFUSED) -
                                  "groups": x.get("groups", []), "region": x.get("region", ""), "vpc": x.get("vpc", ""),
                                  "subnet": x.get("subnet", ""), "desc": x.get("desc", ""), "public": x.get("public", ""),
                                  "port_class": (x.get("pc") or {}).get("name", ""), "risky": bool((x.get("pc") or {}).get("risky")),
-                                 "by": x.get("by", "")} for x in r.get("targets") or []]})  # fmt: skip
+                                 "by": x.get("by", ""), "exposure": x.get("exposure", "")} for x in r.get("targets") or []]})  # fmt: skip
     return out
 
 
@@ -5832,7 +5928,12 @@ def macro_row(account: str, name: str, rep: dict, mode: str = "") -> dict:
         "open": len(open_rules), "open_risky": len(open_risky),
         "open_risky_list": [{"group": r.get("gname") or r.get("group"), "ports": r.get("ports"), "source": r.get("source"),
                              "service": (r.get("pc") or {}).get("svc", ""), "region": r.get("region"),
-                             "enis": r.get("enis", 0)} for r in open_risky[:10]],
+                             "enis": r.get("enis", 0), "reach": {k: len(v) for k, v in (r.get("reach") or {}).items()}}
+                            for r in open_risky[:10]],
+        # every port open to everyone (risky first), and how the internet reaches the interfaces behind them
+        "open_ports": sorted({(not (r.get("pc") or {}).get("risky"), str(r.get("ports"))) for r in open_rules})[:12],
+        "open_reach": {k: len({e for r in open_rules for e in (r.get("reach") or {}).get(k, [])})
+                       for k in REACH if any((r.get("reach") or {}).get(k) for r in open_rules)},
         "open_classes": classes,
         "top_rules": [{"group": r.get("gname") or r.get("group"), "ports": r.get("ports"), "source": r.get("source"),
                        "never": r.get("never", 0), "status": r.get("status"), "region": r.get("region"),
@@ -5883,7 +5984,7 @@ def _external_rules(rules: list, n: int = 5) -> list[dict]:
              "service": (r.get("pc") or {}).get("svc", ""), "never_ext": r.get("never_ext") or 0,
              "never_ext_by": r.get("never_ext_by") or {}, "allowed": r.get("allowed", 0), "here": r.get("here", 0),
              "enis": r.get("enis", 0), "status": r.get("status"), "suggest": (r.get("suggest") or [])[:6],
-             "last_used": r.get("last_used"),
+             "last_used": r.get("last_used"), "reach": {k: len(v) for k, v in (r.get("reach") or {}).items()},
              "seen_from": [{"src": t.get("src"), "name": t.get("name", ""), "cat": t.get("cat", "")}
                            for t in (r.get("top") or [])[:3]]}
             for r in sorted(pick, key=weight)[:n]]  # fmt: skip
