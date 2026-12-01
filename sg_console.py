@@ -2431,6 +2431,17 @@ class Console:
         return dict(job)
 
     # ------------------------------------------------------------------ reading many accounts at once (an OU)
+    def progress(self) -> dict:
+        """What the console is doing now, for the page's progress panel: the read, report builds, single reads.
+        Cheap: nothing here touches the database or AWS."""
+        b = self.batch_status() or {}
+        builds = [{"kind": k.split("|")[0], "range": k.split("|")[1], "done": v.get("done", 0), "todo": v.get("todo", 0),
+                   "failed": v.get("failed", 0), "started": v.get("started")}
+                  for k, v in list(self._builds.items()) if v.get("finished") is None]  # fmt: skip
+        reading = [j["account"] for j in list(self.jobs.values()) if j["status"] in ("starting", "running")]
+        return {"now": time.time(), "builds": builds, "reading": reading[:10], "reading_n": len(reading),
+                "batch": {k: b.get(k) for k in ("id", "status", "read", "to_read", "eta", "count", "cost", "accounts")} if b else None}
+
     def batch_status(self) -> dict | None:
         b = self.batch
         if not b:
@@ -3755,6 +3766,8 @@ def make_handler(console: Console, token: str, port: int):
                     return self._json(200, console.sso_roles())
                 if url.path == "/api/sso/ous":
                     return self._json(200, console.sso_ous(q.get("role", ""), q.get("fresh") == "1"))
+                if url.path == "/api/progress":
+                    return self._json(200, console.progress())
                 if url.path == "/api/batch":
                     return self._json(200, console.batch_status())
                 if url.path == "/api/schedule":

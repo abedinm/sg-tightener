@@ -84,6 +84,11 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .
 #busy { position: fixed; top: 0; left: 0; right: 0; height: 3px; overflow: hidden; z-index: 50; pointer-events: none; }
 #busy::before { content: ""; position: absolute; top: 0; height: 100%; width: 30%; background: var(--accent); animation: slide 1.1s ease-in-out infinite; }
 @keyframes slide { from { left: -30%; } to { left: 100%; } }
+#busyPanel { position: fixed; right: 16px; bottom: 16px; z-index: 60; max-width: min(460px, calc(100vw - 32px)); background: var(--surface); color: var(--ink); border: 1px solid var(--grid); border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.18); padding: 12px 14px; font-size: 13px; }
+#busyPanel h4 { margin: 0 0 6px; font-size: 13px; }
+#busyPanel .bp-row { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+#busyPanel .bp-bar { height: 4px; background: var(--grid); border-radius: 2px; overflow: hidden; margin: 2px 0 4px; }
+#busyPanel .bp-bar > i { display: block; height: 100%; background: var(--accent); }
 @media (prefers-reduced-motion: reduce) { .spin, #busy::before { animation-duration: 2.5s; } }
 .pill { display: inline-block; font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 999px; white-space: nowrap;
   border: 1px solid color-mix(in srgb, var(--p, var(--muted)) 45%, transparent);
@@ -591,6 +596,7 @@ section.nodata .card:not(.empty-state) { display: none; }
 </head>
 <body>
 <div id="busy" role="progressbar" aria-label="Loading" hidden></div>
+<div id="busyPanel" role="status" aria-live="polite" hidden></div>
 <header>
   <div class="bar"><h1>Security Group Console</h1><span class="who" id="who"></span><span class="who" id="mode"></span><span class="who" id="stopAll" hidden><button class="btn danger" type="button" id="stopAllBtn">Stop everything</button> <button class="btn sm" type="button" id="stopAllWhy" aria-expanded="false">Explain</button></span></div>
   <div class="bar small" id="stopAllHelp" hidden><p style="margin:0"><b>Stop everything</b> stops every flow-log read this console is running: the read of many accounts (while it is priced or reading), every single-account read, and the processes doing the reading. What was read so far is kept, and the next read skips those hours. The scheduled read does not start on its own for 12 hours. It shows while anything is being read or priced.</p></div>
@@ -1198,9 +1204,43 @@ section.nodata .card:not(.empty-state) { display: none; }
     const top = slot && slot.previousElementSibling;
     if (top && top.getBoundingClientRect().top < 0) top.scrollIntoView({block: "start"});
   });
+  // ---- what the page is waiting for, and what the console is busy with: shown after 1.5 s instead of a bare bar
+  const WAITING = new Map();
+  let waitSeq = 0, waitTimer = null, progAt = 0, PROG = null;
+  const WAIT_NAME = [["/api/state", "the overview"], ["/api/macro", "every account's figures"], ["/api/refused", "rejected traffic"],
+    ["/api/coverage", "flow log coverage"], ["/api/remediation", "the remediation plan"], ["/api/groups", "security groups"],
+    ["/api/assets", "assets"], ["/api/verdicts", "rule verdicts"], ["/api/outbound-fixes", "outbound rules"], ["/api/drift", "drift"],
+    ["/api/audit", "the audit log"], ["/api/requests", "change requests"], ["/api/settings", "settings"], ["/api/read", "the read"],
+    ["/api/ip", "the IP address"], ["/api/profile", "the account profile"], ["/api/sso", "AWS sign-in"], ["/api/health", "health checks"],
+    ["/api/activity", "the activity log"], ["/api/scanners", "approved scanners"], ["/api/database", "the database"]];
+  const waitName = (p) => (WAIT_NAME.find(([k]) => p.startsWith(k)) || [p, p.split("?")[0].replace("/api/", "")])[1];
+  const KIND_NAME = {macro: "account figures", refused: "rejected traffic", seen: "addresses seen", flow: "flow summaries", estimate: "read estimates"};
+  function drawWaiting() {
+    const box = $("busyPanel"), now = Date.now();
+    const slow = [...WAITING.values()].filter((w) => now - w.t0 > 1500);
+    if (!slow.length) { box.hidden = true; clearInterval(waitTimer); waitTimer = null; return; }
+    if (now - progAt > 3000) { progAt = now; fetch("/api/progress").then((r) => r.json()).then((p) => { PROG = p && p.now ? p : null; }).catch(() => { PROG = null; }); }
+    const secs = (t) => `${Math.round((now - t) / 1000)} s`;
+    let h = `<h4>${loading("Waiting for the console")}</h4>` + slow.map((w) => `<div class="bp-row"><span>Loading ${esc(w.name)}</span><span class="muted">${secs(w.t0)}</span></div>`).join("");
+    const p = PROG, b = p && p.batch;
+    const busyWith = [];
+    if (b && ["running", "pricing", "confirm"].includes(b.status)) {
+      const n = b.status === "pricing" ? (b.accounts || 0) : (b.to_read || 0), d = b.status === "pricing" ? 0 : (b.read || 0);
+      busyWith.push([b.status === "pricing" ? `Pricing a read of ${n} accounts` : b.status === "confirm" ? `A read waits for your yes (Overview)` : `Reading flow logs: ${d} of ${n} accounts${b.eta ? `, about ${Math.ceil(b.eta / 60)} min left` : ""}`, n ? d / n : 0]);
+    }
+    const groups = new Map();  // builds started together move together: one line for each
+    for (const x of (p && p.builds) || []) { const k = `${x.done}|${x.todo}|${Math.round(x.started || 0)}`; const g = groups.get(k) || {...x, names: []}; g.names.push(`${KIND_NAME[x.kind] || x.kind} ${x.range}`); groups.set(k, g); }
+    for (const g of groups.values()) busyWith.push([`Building reports (${g.names.slice(0, 3).join(", ")}${g.names.length > 3 ? ` +${g.names.length - 3}` : ""}): ${g.done} of ${g.todo} accounts${g.failed ? `, ${g.failed} failed` : ""}`, g.todo ? g.done / g.todo : 0]);
+    if (p && p.reading_n && !(b && b.status === "running")) busyWith.push([`Reading ${p.reading_n} account${p.reading_n === 1 ? "" : "s"}: ${p.reading.slice(0, 3).join(", ")}`, null]);
+    if (busyWith.length) h += `<h4 style="margin-top:8px">The console is also busy with</h4>` + busyWith.map(([t, f]) => `<div>${esc(t)}</div>${f == null ? "" : `<div class="bp-bar"><i style="width:${Math.round(f * 100)}%"></i></div>`}`).join("");
+    else if (p) h += '<p class="muted small" style="margin:6px 0 0">Nothing else is running: the answer is being worked out.</p>';
+    box.innerHTML = h;
+    box.hidden = false;
+  }
   async function api(path, body, quiet) {
     const opts = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json", "X-SG-Token": TOKEN}, body: JSON.stringify(body)};
-    if (!quiet) busy(1);
+    const wid = ++waitSeq;
+    if (!quiet) { busy(1); WAITING.set(wid, {name: waitName(path), t0: Date.now()}); if (!waitTimer) waitTimer = setInterval(drawWaiting, 1000); }
     try {
       let r;
       try { r = await fetch(path, opts); }
@@ -1217,7 +1257,7 @@ section.nodata .card:not(.empty-state) { display: none; }
       if (r.status === 503 && j.database === false) dbDown();
       if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
       return j;
-    } finally { if (!quiet) busy(-1); }
+    } finally { if (!quiet) { busy(-1); WAITING.delete(wid); drawWaiting(); } }
   }
   async function consoleBack() {  // up to 30 s for a restarting console to answer again
     for (let i = 0; i < 15; i++) {
