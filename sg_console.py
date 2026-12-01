@@ -114,6 +114,7 @@ def _kind_version(kind: str) -> int:
 
 
 SHOW_OLD = ("refused", "macro")  # reports whose rows from an earlier version are shown while being rebuilt
+LIGHT_KINDS = ("flow", "estimate")  # built without loading flow-log rows: in the console's process, never queued
 PAUSE_BUILDS = 1800  # Stop on the progress panel holds report builds this long (Resume starts them at once)
 REPORT_CACHE_VERSION = 9  # 9: refused flows per period; 5: refused rows carry every target and the verdict; 6, 7: one service is not a scan; 8: the day before
 # a page asking for a report some accounts have no row in yet gets the rows there are at once, and the rest are
@@ -1030,13 +1031,17 @@ class Console:
                 LOG.warning("report %s %s for %s failed after %.1f s: %s", kind, range_key, account, secs, err)
             elif secs > 30:
                 LOG.info("report %s %s for %s took %.0f s", kind, range_key, account, secs)
+            st.setdefault("built", set()).add(account)
             if keep and not err:  # not kept on error: an error is not "no flow logs", and the next build tries again
                 keep(account, row)
             out.append(row)
 
         args = [(kind, a, n, range_key) for a, n in items]
         try:
-            if REPORTS_WAIT or getattr(sg_review.report_row, "__module__", "") != "sg_review":  # tests: here, at once
+            # tests, and the light views (a few milliseconds an account, no flow-log rows loaded): here, at once. In
+            # the heavy queue they waited behind every account's full rebuild, and Remediate's account list and the
+            # read's cost sat on "Loading" for half an hour
+            if REPORTS_WAIT or kind in LIGHT_KINDS or getattr(sg_review.report_row, "__module__", "") != "sg_review":
                 for x in args:
                     took(x[1], sg_review.report_row_safe(x))
             else:
@@ -1054,7 +1059,9 @@ class Console:
                         # the process that built it, and a long-lived one would keep them for every account after
                         with multiprocessing.get_context("spawn").Pool(n, maxtasksperchild=4,
                                                                        **_child_data_dir(nice=True)) as pool:  # fmt: skip
-                            for (_, a, _, _), got in zip(args, pool.imap(sg_review.report_row_safe, args, chunksize=1)):
+                            # as each finishes, in any order: one large account held back the count (and the rows
+                            # of every account behind it) for minutes, and the build looked hung
+                            for a, got in pool.imap_unordered(sg_review.report_row_tagged, args, chunksize=1):
                                 took(a, got)
                                 if st.get("stop"):  # Stop on the page: the pool is ended, its processes with it
                                     LOG.info("building %s %s stopped from the page after %d", kind, range_key, st["done"])
@@ -1062,10 +1069,12 @@ class Console:
                     except Exception:  # processes not available here: build the rest one by one
                         LOG.exception("building %s reports in processes failed after %d; building the rest here",
                                       kind, len(out))
-                        for x in args[len(out):]:
+                        built = set(st.get("built") or ())
+                        for x in args:
                             if st.get("stop"):
                                 break
-                            took(x[1], sg_review.report_row_safe(x))
+                            if x[1] not in built:
+                                took(x[1], sg_review.report_row_safe(x))
                     finally:
                         HEAVY.give(n)
         finally:
@@ -1780,8 +1789,8 @@ class Console:
                     try:
                         with multiprocessing.get_context("spawn").Pool(n, maxtasksperchild=4,
                                                                        **_child_data_dir(nice=True)) as pool:  # fmt: skip
-                            for x, rows in zip(items, pool.imap(sg_review.report_rows_safe, items, chunksize=1)):
-                                took(x[0], rows)
+                            for a, rows in pool.imap_unordered(sg_review.report_rows_tagged, items, chunksize=1):
+                                took(a, rows)
                                 if st.get("stop"):  # Stop on the page: the pool is ended, its processes with it
                                     LOG.info("report builds stopped from the page after %d of %d", st["done"], st["todo"])
                                     break

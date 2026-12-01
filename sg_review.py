@@ -5381,6 +5381,16 @@ def report_row_safe(args: tuple) -> tuple:
         return None, f"{type(exc).__name__}: {exc}", time.time() - t
 
 
+def report_row_tagged(args: tuple) -> tuple:
+    """(account, report_row_safe(args)): for builds that take results as they finish, in any order."""
+    return args[1], report_row_safe(args)
+
+
+def report_rows_tagged(args: tuple) -> tuple:
+    """(account, report_rows_safe(args)): for builds that take results as they finish, in any order."""
+    return args[0], report_rows_safe(args)
+
+
 def report_rows_safe(args: tuple) -> dict:
     """{(kind, range): (row, error or None, seconds)} for one account's views, ``args`` (account, name, views): the
     account is loaded once for all of them (a load per view read every account's rows eight times over), and what
