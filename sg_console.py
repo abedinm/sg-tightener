@@ -3911,7 +3911,8 @@ def _read_child(data_dir: str, account: str, name: str, creds: tuple, region: st
 class _Heavy:
     """One budget for every process that can hold gigabytes: flow-log reads, report builders and plans. Reads (2),
     reports (2) and plans (2) each had a limit of their own, so all six could run at once. At most HEAVY_MAX run
-    together, and one more starts only while macOS reports memory to spare; the first always goes."""
+    together, and one more starts only while macOS reports memory to spare and the processors are not already
+    busy; the first always goes."""
 
     def __init__(self) -> None:
         self.used = 0
@@ -3923,7 +3924,7 @@ class _Heavy:
             while True:
                 if stop is not None and stop.is_set():
                     return 0
-                if self.used == 0 or (self.used < HEAVY_MAX and _mem_free_pct() >= READ_MEM_FLOOR):
+                if self.used == 0 or (self.used < HEAVY_MAX and _mem_free_pct() >= READ_MEM_FLOOR and not _cpu_busy()):
                     got = max(1, min(want, HEAVY_MAX - self.used))
                     self.used += got
                     return got
@@ -3936,6 +3937,15 @@ class _Heavy:
 
 
 HEAVY = _Heavy()
+
+
+def _cpu_busy() -> bool:
+    """Whether the Mac's processors are already busy (the last minute's load over three quarters of its cores):
+    then no second heavy process starts, whatever the memory."""
+    try:
+        return os.getloadavg()[0] > 0.75 * (os.cpu_count() or 4)
+    except OSError:
+        return False
 
 
 def _mem_free_pct() -> int:

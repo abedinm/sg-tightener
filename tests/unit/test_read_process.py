@@ -85,6 +85,7 @@ def test_reads_reports_and_plans_share_one_memory_budget(monkeypatch):
     h = sg_console._Heavy()
     monkeypatch.setattr(sg_console, "HEAVY_MAX", 3)
     monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 90)
+    monkeypatch.setattr(sg_console, "_cpu_busy", lambda: False)
     assert h.take(2) == 2 and h.take(5) == 1, "a report pool is sized to the room left"
     stop = threading.Event()
     threading.Timer(0.2, stop.set).start()
@@ -92,3 +93,13 @@ def test_reads_reports_and_plans_share_one_memory_budget(monkeypatch):
     h.give(3)
     monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 5)
     assert h.take(2) == 2, "the first always goes, however short of memory"
+
+
+def test_no_second_heavy_process_while_the_processors_are_busy(monkeypatch):
+    h = sg_console._Heavy()
+    monkeypatch.setattr(sg_console, "_mem_free_pct", lambda: 90)
+    monkeypatch.setattr(sg_console, "_cpu_busy", lambda: True)
+    assert h.take(1) == 1, "the first always goes"
+    stop = threading.Event()
+    threading.Timer(0.2, stop.set).start()
+    assert h.take(1, stop) == 0, "a second waits for the processors"
