@@ -1723,7 +1723,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     if (!refusedData) refusedData = await api("/api/refused?range=24h", undefined, true).catch(() => null);
     if (!AV.pick) $("aBody").innerHTML = (M.building ? `<p class="muted small">${M.building} account(s) still being worked out: the figures fill in as they finish.</p>` : "") + A_EMPTY;
     // still being worked out: fetch again in the background, keeping what is shown (and searchable) meanwhile
-    if (M.building) later(async () => { if ($("tab-accounts").hidden) return; try { const N = await api("/api/macro?range=1m", undefined, true); M = N; drawAList(); loadAccounts(true); } catch (e) { /* tried again later */ } }, 6000);
+    if (M.building || M.owners_pending) later(async () => { if ($("tab-accounts").hidden) return; try { const N = await api("/api/macro?range=1m", undefined, true); M = N; drawAList(); loadAccounts(true); } catch (e) { /* tried again later */ } }, 6000);
     drawAList();
     if (AV.pick) drawAccountView();
   }
@@ -3373,11 +3373,20 @@ section.nodata .card:not(.empty-state) { display: none; }
   }));
   $("fReadWhy").addEventListener("click", () => { const h = $("fReadHelp"); h.hidden = !h.hidden; $("fReadWhy").setAttribute("aria-expanded", String(!h.hidden)); });
 
-  async function loadRefused() {
+  // quiet: asked again in the background while rows are built. The page is only drawn again when something in
+  // it changed, and never blanked first: drawing it every 4 seconds made it flicker and jump while being read
+  let refusedSig = "";
+  async function loadRefused(quiet) {
     drawReadNow();
     if (!S) await loadState();
-    $("refusedRows").innerHTML = `<tr><td colspan="8" class="muted">${loading("Reading…")}</td></tr>`;
-    refusedData = await api(`/api/refused?range=${encodeURIComponent($("fRange").value)}`);
+    if (quiet !== true) { refusedSig = ""; $("refusedRows").innerHTML = `<tr><td colspan="8" class="muted">${loading("Reading…")}</td></tr>`; }
+    const got = await api(`/api/refused?range=${encodeURIComponent($("fRange").value)}`, undefined, quiet === true);
+    const sig = [got.rows.length, got.rows.reduce((n, r) => n + (Number(r.flows) || 0), 0), got.accounts.length, got.building, got.old,
+      got.build && got.build.done, got.build && got.build.failed, Object.keys(got.owners || {}).length].join("|");
+    const same = quiet === true && sig === refusedSig && refusedData;
+    refusedSig = sig;
+    if (same) { refusedData.build = got.build; scheduleRefused(got); return; }
+    refusedData = got;
     if (!M) api("/api/macro?range=1m", undefined, true).then((m) => { if (!M) { M = m; drawRefused(); } }).catch(() => {});  // owners' names, when ready
     const fa = $("fAcct"), keep = fa.value;
     fa.innerHTML = '<option value="">Every account</option>' + refusedData.accounts.map((a) => `<option value="${esc(a.account)}">${esc(a.name || a.account)}</option>`).join("");
@@ -3402,8 +3411,12 @@ section.nodata .card:not(.empty-state) { display: none; }
     drawAttention();
     $("tab-refused").classList.toggle("nodata", !refusedData.accounts.length && !building);
     drawRefused();
+    scheduleRefused(refusedData);
+  }
+  function scheduleRefused(d) {
+    const range = $("fRange").value;
     clearTimeout(refusedAgain);
-    if (building || old || B?.running) refusedAgain = later(() => { if ($("fRange").value === range && !$("tab-refused").hidden) loadRefused().catch(() => {}); }, 4000);
+    if (d.building || d.old || d.build?.running) refusedAgain = later(() => { if ($("fRange").value === range && !$("tab-refused").hidden) loadRefused(true).catch(() => {}); }, 4000);
   }
   let refusedAgain = 0, attAll = false;
   // Accounts that need attention, worst first by the order chosen; the others behind a button
