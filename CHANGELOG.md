@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 5.64.0 - 2026-12-01
+
+- **A port no longer shows as an external scanning source**: where two flow logs with different formats write to one log group, each query now reads only its own format's lines. Before, a line in the other format was read with every field shifted (a port as the source, "OK" as the protocol). Rows already read that way are dropped on load: 89% of one account's rows, which also made its reports slow and heavy to build.
+- **Flow log coverage on the Overview**: each account's share of every day read and the hours that failed, gaps first (7, 14, 30 or 90 days).
+- **Account owners**: the most junior person an account's tags name (Platform Custodian first, Linked Executive last), shown under internal scanning sources on IPs of Interest and beside each destination account. The Accounts tab fills the owner in once the tags are looked up.
+- **Report ranges share one pass over the whole read**: 30% to 8x faster, identical results.
+- **An account being read keeps its last reports until the read ends**, then they are built once (a large account's reports were rebuilt every ten minutes while its slices landed).
+- **Rejected traffic no longer flickers** while reports build: drawn again only when its figures change, never blanked first.
+- A flow-log source that is not an address ("-") no longer breaks every report of its account.
+- Reads say TB **scanned in AWS (not downloaded)**.
+
 ## 5.63.0 - 2026-12-01
 
 - **Report builds 3 to 4 times faster on large accounts** (46 s to 12 s), with identical results checked against 5.62.0 on real accounts.
