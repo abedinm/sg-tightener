@@ -88,7 +88,7 @@ READ_PROC_GATE = threading.BoundedSemaphore(READ_PROC_MAX)
 REPORT_GATE = threading.BoundedSemaphore(1)  # one parallel report build at a time, whichever report asks
 # A report kind whose rows changed shape since REPORT_CACHE_VERSION: only that kind is rebuilt (a single global bump
 # rebuilt every report of every account at once). 9: own interfaces carry launch time, image and VPC.
-KIND_VERSIONS = {"seen": 9, "macro": 13, "refused": 10}  # refused 10: how an internet source reached each target; macro 13: open ports and how the internet reaches them; macro 9: connection resets; 10: outbound rules by class; 12: remediated series
+KIND_VERSIONS = {"seen": 9, "macro": 13, "refused": 11}  # refused 11: common issues (hint, resets by cause); 10: how an internet source reached each target; macro 13: open ports and how the internet reaches them; macro 9: connection resets; 10: outbound rules by class; 12: remediated series
 
 
 def _approve_scan(r: dict, scanners: dict) -> dict:
@@ -1860,7 +1860,8 @@ class Console:
         return {"range": range_key, "rows": rows, "accounts": accounts, "types": types, "no_flow_logs_read": len(unread),
                 "building": building, "old": old, "build": self.build_status("refused", range_key),
                 "gnames": self._group_names({a["account"] for a in accounts}),
-                "owners": self._owner_names({a["account"] for a in accounts}), "scanners": scanners}
+                "owners": self._owner_names({a["account"] for a in accounts}), "scanners": scanners,
+                "issues": sg_review.ISSUES}
 
     # ------------------------------------------------------------------ accounts whose hosts scan on purpose
     def scanners(self) -> dict:

@@ -1188,3 +1188,33 @@ def test_how_the_internet_reaches_an_interface_igw_tgw_or_nat():
     assert sg_flows._route_via({"NatGatewayId": "nat-1"}) == "nat"
     assert sg_flows._route_via({"TransitGatewayId": "tgw-1"}) == "tgw"
     assert sg_flows._route_via({"GatewayId": "igw-1"}) == "igw"
+
+
+def test_common_issues_are_recognised_from_who_and_where():
+    enis = {"eni-c": {"desc": "ElastiCache s-afs1-x-prd-cache-001"}, "eni-v": {"svc": "com.amazonaws.elasticache.serverless.af-south-1.vpce-svc-1"}}
+    assert sg_flows.refused_hint("10.1.1.2", {"targets": {("eni-v", "6", 6380, "10.0.0.6"): 9}}, enis, {"cat": "internal"}) == "valkey-6380"
+    cache = {"targets": {("eni-c", "6", 6380, "10.0.0.5"): 40}}
+    assert sg_flows.refused_hint("10.1.1.1", cache, enis, {"cat": "internal"}) == "valkey-6380"
+    assert sg_flows.refused_hint("52.116.201.48", {"targets": {}}, enis, {"cat": "internet"}) == "instana"
+    gh = {"targets": {("eni-x", "6", 51000, "10.0.0.9"): 3}}
+    assert sg_flows.refused_hint("140.82.112.3", gh, enis, {"cat": "internet", "owner": "GITHUB"}) == "github-config"
+    late = {"targets": {("eni-x", "6", p, "10.0.0.9"): 1 for p in (40001, 40002, 40003)}}
+    assert sg_flows.refused_hint("8.8.8.8", late, enis, {"cat": "internet"}) == "late-resets"
+    assert sg_flows.refused_hint("8.8.8.8", late, enis, {"cat": "internet", "group": "scanner"}) == "", "a known scanner scans"
+    scan = {"targets": {("eni-x", "6", p, "10.0.0.9"): 1 for p in (22, 3389, 445)}}
+    assert sg_flows.refused_hint("8.8.8.8", scan, enis, {"cat": "internet"}) == "", "listening ports: a real scan"
+
+
+def test_resets_are_put_down_to_kafka_sts_or_idle_rds():
+    snap = {"enis": {"eni-k": {"desc": "DO NOT DELETE - Amazon MSK network interface for cluster"},
+                     "eni-r": {"desc": "RDSNetworkInterface"}, "eni-s": {"desc": "VPC Endpoint Interface vpce-1"}},
+            "privatelink": {"endpoints": [{"service": "com.amazonaws.af-south-1.sts", "enis": ["eni-s"]}]}}
+    doc = {"regions": {"af-south-1": {"snapshot": snap}}, "chunks": [
+        {"st": "ok", "r": "af-south-1", "s": 0, "e": 3600, "rst": [
+            ["10.0.0.1", "10.0.0.9", "eni-k", "6", 9098, 500, "in"], ["10.0.0.1", "10.0.0.8", "eni-s", "6", 443, 100, "in"],
+            ["10.0.0.2", "10.0.0.7", "eni-r", "6", 5432, 30, "out"], ["10.0.0.2", "10.0.0.7", "eni-r", "6", 5432, 5, "in"]]}]}
+    got = sg_flows.reset_issues(doc)
+    assert got["kafka-churn"]["resets"] == 500 and got["kafka-churn"]["top"][0] == ["10.0.0.1", 500]
+    assert got["sts-churn"]["resets"] == 100
+    assert got["rds-idle"]["resets"] == 30, "only resets RDS sent"
+    assert sg_flows.reset_issues({"regions": {}, "chunks": []}) == {}

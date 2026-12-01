@@ -1131,6 +1131,130 @@ def save(doc: dict) -> None:
 KAFKA_PORTS = (9092, 9098)  # Kafka and Amazon MSK brokers listen on 9092 to 9098 (plaintext, TLS, SASL, IAM)
 MSK_DESC = "Amazon MSK network interface"
 
+# Common network issues, found in the flow logs by themselves (from the live-prd "random resets" checklist, Dec 2026).
+# Each: what it looks like, why, what to check and what to do. Refused rows carry a "hint" (one of these keys) and
+# each account's refused report its resets by cause; the page explains them beside the rows.
+ISSUES = {
+    "valkey-6380": {
+        "title": "Valkey / ElastiCache Serverless reader port (6380) blocked",
+        "symptom": "Slow or timed-out cache reads; connections to port 6380 refused in the flow logs.",
+        "cause": "Serverless caches take writes on 6379 and replica reads on 6380. A client reading from replicas uses "
+                 "6380, but the cache's security group usually allows only 6379, so every attempt is dropped.",
+        "check": "Is the client set to read from replicas (Lettuce ReadFrom.REPLICA*, ioredis or redis-py read from "
+                 "replica, or the reader endpoint)? Does the cache's security group allow TCP 6380 from the pods?",
+        "fix": "Allow TCP 6380 on the cache's security group from the same sources as 6379, or turn replica reads off."},
+    "kafka-churn": {
+        "title": "Kafka (MSK IAM) client churn",
+        "symptom": "MSK IAMNumberOfConnectionRequests far above ConnectionCount; many short connections to the brokers "
+                   "ended by a reset, and many short STS calls.",
+        "cause": "The app builds a new Kafka producer, consumer or admin client (and a new AWS credentials provider) for "
+                 "each message, request or retry.",
+        "check": "MSK CloudWatch metrics per broker: a healthy cluster runs well under 1 IAM connection request a second. "
+                 "Review where the Kafka clients are created.",
+        "fix": "One long-lived client per process, reused; cache credentials; set reconnect.backoff.ms and "
+               "reconnect.backoff.max.ms."},
+    "sts-churn": {
+        "title": "STS endpoint connections reset (credentials fetched over and over)",
+        "symptom": "Many connections to the STS endpoint ended by a reset, usually from the same pods as Kafka churn.",
+        "cause": "A new AWS credentials provider per client or per call, or idle pooled connections the endpoint has "
+                 "already closed (PrivateLink endpoints close idle connections after 350 seconds).",
+        "check": "Is a credentials provider (or SDK client) created per request? Compare the SDK pool's idle timeout "
+                 "with 350 seconds.",
+        "fix": "Reuse one credentials provider and SDK client per process; evict idle connections before 350 seconds."},
+    "rds-idle": {
+        "title": "Idle pooled database connections reset by RDS",
+        "symptom": "Occasional \"connection reset\" on the first query after a quiet spell.",
+        "cause": "The pool keeps idle connections longer than the database or the path allows (RDS idle and session "
+                 "timeouts, a NAT gateway or PrivateLink at 350 seconds).",
+        "check": "Compare the pool's idleTimeout and maxLifetime (HikariCP, for example) with RDS's idle and session "
+                 "timeouts.",
+        "fix": "Make the pool's idle eviction shorter than the server's, turn on TCP keepalive, and validate "
+               "connections before reuse."},
+    "github-config": {
+        "title": "Config Server fetching from GitHub",
+        "symptom": "Steady outbound traffic to github.com from config-server pods, and GitHub addresses refused, "
+                   "sometimes shown as scanning.",
+        "cause": "With no refresh rate set, every config request runs a git fetch; GitHub then closes the idle HTTPS "
+                 "connections, and its late resets arrive after the security group stopped tracking them.",
+        "check": "Is spring.cloud.config.server.git.refresh-rate set?",
+        "fix": "Set the refresh rate (60 to 300 seconds) so the server reuses its local clone between fetches."},
+    "instana": {
+        "title": "Instana agent repository (expected traffic)",
+        "symptom": "Refused packets from the Instana agent repository (artifact-public.instana.io).",
+        "cause": "The Instana agent DaemonSet downloading its sensors and updates; the refused packets are harmless late "
+                 "resets.",
+        "check": "Nothing for app teams.",
+        "fix": "None. Treat it as known, expected traffic; platform may set up an internal mirror of the repository."},
+    "late-resets": {
+        "title": "Late resets from a server we called (not a scan)",
+        "symptom": "An internet address refused on many of our high ports, so it looks like a scan.",
+        "cause": "Our own outbound connection to it had already closed; its reset (from port 443 or another service "
+                 "port, to a different ephemeral port each time) arrived after the security group stopped tracking it. "
+                 "A real scan sends SYNs to our listening ports.",
+        "check": "Is this a service the account calls (an API, a SaaS, a repository)? Do the refused ports sit in the "
+                 "ephemeral range (1024 up)?",
+        "fix": "Nothing to block. If it is frequent, the caller's idle connections outlive the server's timeout: see "
+               "idle pooled connections."},
+}
+EXPECTED_IPS = {"52.116.201.48": "instana"}  # known, expected sources: shown as their issue, not as a threat
+
+
+def _is_cache(e: dict) -> bool:
+    """An ElastiCache node, or a serverless cache's endpoint (its interfaces are VPC endpoint ones)."""
+    return "ElastiCache" in (e.get("desc") or "") or ".elasticache." in (e.get("svc") or "")
+
+
+def refused_hint(src: str, r: dict, enis: dict, lb: dict) -> str:
+    """The ISSUES key a refused source most likely is, or "": from who it is and what it was refused at."""
+    if src in EXPECTED_IPS:
+        return EXPECTED_IPS[src]
+    who = f"{lb.get('provider', '')} {lb.get('owner', '')} {lb.get('name', '')}".lower()
+    if "instana" in who:
+        return "instana"
+    if "github" in who:
+        return "github-config"
+    tg = r.get("targets") or {}
+    if any(str(t[2]) == "6380" and _is_cache(enis.get(t[0]) or {}) for t in tg):
+        return "valkey-6380"
+    ports = {int(t[2] or 0) for t in tg}
+    if (lb.get("cat") not in ("internal", "datacentre") and lb.get("group") not in ("scanner", "anon", "threat")
+            and ports and min(ports) >= 1024 and max(len(ports), r.get("ports", 0)) >= 3):
+        return "late-resets"
+    return ""
+
+
+def reset_issues(doc: dict, hours: float = 24) -> dict:
+    """Connections reset in the last ``hours`` read, by cause: Kafka client churn (resets at MSK brokers), STS
+    endpoint churn, idle pooled connections reset by RDS. {key: {"resets", "hours", "per_hour", "top": [[src,
+    resets]]}}. Needs slices read with tcp-flags; {} without."""
+    chunks = [c for c in doc["chunks"] if c["st"] in ("ok", "cut") and "rst" in c]
+    if not chunks:
+        return {}
+    end = max(c["e"] for c in chunks)
+    win = [c for c in chunks if c["e"] > end - hours * HOUR]
+    enis, sts = {}, set()
+    for x in doc["regions"].values():
+        snap = x.get("snapshot") or {}
+        enis.update(snap.get("enis") or {})
+        for ep in (snap.get("privatelink") or {}).get("endpoints") or []:
+            if str(ep.get("service", "")).endswith(".sts"):
+                sts.update(ep.get("enis") or [])
+    got: dict = {}
+    for c in win:
+        for src, _own, eni, _proto, _port, n, way in c["rst"]:
+            if not src or not n:
+                continue
+            desc = (enis.get(eni) or {}).get("desc") or ""
+            key = ("kafka-churn" if MSK_DESC in desc else "sts-churn" if eni in sts
+                   else "rds-idle" if way == "out" and (desc == "RDSNetworkInterface" or "DBProxy" in desc) else "")
+            if key:
+                g = got.setdefault(key, {})
+                g[src] = g.get(src, 0) + n
+    span = max(HOUR, sum(c["e"] - c["s"] for c in win) / max(1, len({c["r"] for c in win}))) / HOUR
+    return {k: {"resets": sum(v.values()), "hours": round(span, 1), "per_hour": round(sum(v.values()) / span),
+                "top": sorted(([s2, n] for s2, n in v.items()), key=lambda x: -x[1])[:5]}
+            for k, v in got.items()}
+
 
 def kafka_ips(snapshots) -> list[str]:
     """The addresses of the Amazon MSK broker interfaces in these region snapshots."""
@@ -2100,6 +2224,11 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         for gid in e["groups"]:
             if gid in groups:
                 groups[gid]["enis"].append(eid)
+    for snap in snaps.values():  # an endpoint interface's service (a serverless cache's, STS's): for the hints
+        for ep in (snap.get("privatelink") or {}).get("endpoints") or []:
+            for eid in ep.get("enis") or []:
+                if eid in enis and ep.get("service"):
+                    enis[eid]["svc"] = ep["service"]
     own_ips = {ip for e in enis.values() for ip in [*e["ips"], *(e.get("ipv6") or [])]}
     eni_ips = {eid: {*e["ips"], *(e.get("ipv6") or [])} for eid, e in enis.items()}  # built once, not per row
     covers: dict[tuple, bool] = share.setdefault("covers", {})  # (interface, protocol, port) -> a rule lets it in
@@ -2449,6 +2578,7 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         row["probes"] = max(len({k[1:] for k in r["targets"]}), row["ports"], row["dsts"])
         row["verdict"] = verdicts[src]
         row["sweep"] = _sweeps(r, enis) and row["verdict"].get("key") != "kafka-replies"
+        row["hint"] = refused_hint(src, r, enis, row)
         refused.append(row)
     suggestions = _suggest(rej, enis, groups, snaps, lab)
 
@@ -5311,7 +5441,7 @@ def refused_rows(account: str, name: str, rep: dict, limit: int = ORG_REFUSED) -
                     "scan": bool(r.get("sweep")), "threat": r.get("group") == "threat",
                     "tor": r.get("group") == "anon",
                     "privatelink": any(x.get("kind") == "vpc endpoint" for x in r.get("targets") or []),
-                    "kafka": v.get("key") == "kafka-replies",
+                    "kafka": v.get("key") == "kafka-replies", "hint": r.get("hint", ""),
                     # everything the Fix dialog shows: who the source is, every place it tried, and why it was refused
                     "provider": r.get("provider", ""), "what": r.get("what", ""), "range": r.get("range", ""),
                     "service": r.get("service", ""), "src_vpc": r.get("vpc", ""), "by": t.get("by", ""),
@@ -5565,7 +5695,8 @@ def report_row(kind: str, account: str, name: str, range_key: str, doc=_UNSET, s
                         "first": _evidence(doc)[0],
                         "covered": round(sum(cov) / len(cov), 2), "bins": rep.get("bins") or [],
                         "by_type": ((rep.get("series") or {}).get("by_group") or {}).get("refused") or {},
-                        "by_type_flows": ((rep.get("series") or {}).get("by_group") or {}).get("refused_flows") or {}}}  # fmt: skip
+                        "by_type_flows": ((rep.get("series") or {}).get("by_group") or {}).get("refused_flows") or {},
+                        "issues": reset_issues(doc) if range_key == "24h" else {}}}  # fmt: skip
 
 
 def permitted_ips(rules: list) -> int:

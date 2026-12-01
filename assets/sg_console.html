@@ -1056,6 +1056,9 @@ section.nodata .card:not(.empty-state) { display: none; }
     <div class="card" id="fChartCard"><div class="card-head"><h3 style="margin:0">Refused over time</h3><span class="muted small" id="fChartNote"></span></div>
       <p class="muted small">Refused in each period, one line per kind of source: distinct source IP addresses (<b>Sources</b>) or connection attempts (<b>Flows</b>). Follows the account and time filters above. It ends at <b>Last scanned</b>, the newest flow logs read: later traffic shows after the next read (scheduled on the Overview, or <b>Read</b> there now).</p>
       <div id="fChart"></div></div>
+    <div class="card" id="fIssCard"><div class="card-head"><h3 style="margin:0">Common network issues, found automatically</h3><span class="muted small" id="fIssNote"></span></div>
+      <p class="muted small" style="margin:0 0 6px">Known causes of refused and reset connections, recognised in the last day's flow logs: a cache's reader port blocked, Kafka or STS clients rebuilt over and over, idle pooled connections reset, GitHub and other servers' late resets mistaken for scans, expected agent traffic. Each says how much, where, who owns it, and what to check and fix. Look first at the ones with the most a day. <b>Show rows</b> lists them in the table below.</p>
+      <div id="fIssues"></div></div>
     <div class="card" id="fApprCard"><div class="card-head"><h3 style="margin:0">Approved scanners</h3><span class="muted small" id="fApprNote"></span></div>
       <p class="muted small" style="margin:0 0 6px">Accounts whose hosts scan on purpose, such as a security team's vulnerability scanner. Their internal scans are left out of everything on this tab (IPs of Interest, the charts, the table and the counts); tick <b>Show their scans</b> to see them, marked <b>approved scanner</b> (info, not critical). Add one by picking its account, or with <b>Approve its account</b> beside an internal scanning source.</p>
       <div class="acts" style="margin:0 0 6px"><select id="fApprAcct" aria-label="Account to approve as a scanner"></select><input id="fApprNoteIn" type="text" placeholder="Why (e.g. Qualys scanner)" aria-label="Why this account scans" style="width:220px"><button class="btn" type="button" id="fApprAdd">Approve</button><label class="small"><input type="checkbox" id="fApprShow"> Show their scans</label><button class="btn sm" type="button" id="fApprWhy" aria-expanded="false">Explain</button></div>
@@ -3513,8 +3516,32 @@ section.nodata .card:not(.empty-state) { display: none; }
     drawAttention();
     $("tab-refused").classList.toggle("nodata", !refusedData.accounts.length && !building);
     drawApproved();
+    drawIssues();
     drawRefused();
     scheduleRefused(refusedData);
+  }
+  // Common network issues: refused rows by their hint, and each account's resets by cause (last day)
+  let issFilter = "";
+  function issueHelp(k) {
+    const x = (refusedData.issues || {})[k] || {};
+    return `<dl class="small" style="margin:4px 0 8px"><dt><b>What it looks like</b></dt><dd>${esc(x.symptom || "")}</dd><dt><b>Why</b></dt><dd>${esc(x.cause || "")}</dd><dt><b>Check</b></dt><dd>${esc(x.check || "")}</dd><dt><b>Fix</b></dt><dd>${esc(x.fix || "")}</dd></dl>`;
+  }
+  function drawIssues() {
+    const cat = refusedData.issues || {}, by = new Map();
+    const add = (k, acct, n, src, unit) => { const x = by.get(k) || {k, n: 0, unit, accts: new Map(), srcs: new Map()}; x.n += n; x.accts.set(acct, (x.accts.get(acct) || 0) + n); if (src) x.srcs.set(src, (x.srcs.get(src) || 0) + n); by.set(k, x); };
+    for (const r of refusedData.rows) if (r.hint && (!r.approved_scanner || $("fApprShow").checked)) add(r.hint, r.account, Number(r.flows) || 0, r.src, "refused flows a day");
+    for (const a of refusedData.accounts) for (const [k, v] of Object.entries(a.issues || {})) for (const [src, n] of v.top || []) add(k, a.account, Math.round(n * 24 / Math.max(1, v.hours)), src, "resets a day");
+    const list = [...by.values()].sort((p, q) => (p.k === "instana") - (q.k === "instana") || q.n - p.n);
+    $("fIssNote").textContent = list.length ? `${list.length} found` : "none found";
+    $("fIssues").innerHTML = list.length ? `<table class="small"><thead><tr><th>Issue</th><th class="num">How much</th><th>Accounts (owner)</th><th>Busiest sources</th><th></th></tr></thead><tbody>${list.map((x) => {
+      const accts = [...x.accts].sort((p, q) => q[1] - p[1]);
+      return `<tr><td><b>${esc((cat[x.k] || {}).title || x.k)}</b><details class="screen-only"><summary class="btn sm" style="margin:4px 0 0">Explain</summary>${issueHelp(x.k)}</details></td>
+        <td class="num"><b>${big(x.n)}</b><div class="muted">${esc(x.unit)}</div></td>
+        <td>${accts.slice(0, 5).map(([a, n]) => `<div style="white-space:nowrap">${esc(acctLabel(a))}${ownerName(a) ? ` <span class="muted">· ${esc(ownerName(a))}</span>` : ""} <span class="muted">${big(n)}</span></div>`).join("")}${accts.length > 5 ? `<div class="muted">+${accts.length - 5} more</div>` : ""}</td>
+        <td>${[...x.srcs].sort((p, q) => q[1] - p[1]).slice(0, 3).map(([s2]) => `<code>${esc(s2)}</code>`).join("<br>")}</td>
+        <td>${x.unit.startsWith("refused") ? `<button class="btn sm" type="button" data-issrows="${esc(x.k)}">${issFilter === x.k ? "Show all rows" : "Show rows"}</button>` : ""}</td></tr>`;
+    }).join("")}</tbody></table><p class="muted small">Refused flows are the last day's; resets come from slices read with TCP flags, scaled to a day. Kafka, STS and RDS resets need the flow-log format to include tcp-flags.</p>` : '<p class="muted small" style="margin:0">None of the known causes showed up in the last day.</p>';
+    for (const b of $("fIssues").querySelectorAll("[data-issrows]")) b.addEventListener("click", () => { issFilter = issFilter === b.dataset.issrows ? "" : b.dataset.issrows; drawIssues(); drawRefused(); $("refusedRows").closest(".card").scrollIntoView({block: "start"}); });
   }
   // Approved scanners: accounts whose hosts scan on purpose
   function drawApproved() {
@@ -3675,7 +3702,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     const q = $("fQ").value.toLowerCase().trim(), sev = $("fSev").value, acct = $("fAcct").value, risky = $("fRisky").checked, nw = $("fNew").checked, wh = $("fWhere").value;
     const whereOk = (r) => !wh || (wh === "ext" ? !r.internal : wh === "int" ? r.internal : wh === "v6" ? r.v6 : wh === "bad" ? r.threat || r.tor : r.scan);
     const showAppr = $("fApprShow").checked, hiddenAppr = showAppr ? 0 : refusedData.rows.filter((r) => r.approved_scanner).length;
-    const shown = refusedData.rows.filter((r) => (showAppr || !r.approved_scanner) && (!sev || r.sev === sev) && (!acct || r.account === acct) && (!risky || r.risky) && (!nw || r.new) && whereOk(r) && (!q ||
+    const shown = refusedData.rows.filter((r) => (showAppr || !r.approved_scanner) && (!issFilter || r.hint === issFilter) && (!sev || r.sev === sev) && (!acct || r.account === acct) && (!risky || r.risky) && (!nw || r.new) && whereOk(r) && (!q ||
       rowText(r).includes(q)));
     $("fN").textContent = `${shown.length.toLocaleString()} of ${refusedData.rows.length.toLocaleString()}${hiddenAppr ? ` (${hiddenAppr.toLocaleString()} from approved scanners hidden)` : ""}`;
     drawRefusedChart(acct);
@@ -3690,7 +3717,7 @@ section.nodata .card:not(.empty-state) { display: none; }
       <td><code>${esc(PROTO[r.proto] || r.proto)} ${esc(r.port)}</code>${r.risky ? " ⚠" : ""} <span class="muted small">${esc(r.port_class)}</span>
         <div class="muted small">${esc(r.kind)} ${esc(r.dst)} · ${esc(r.region)}${r.ports > 1 ? ` · ${r.ports} ports` : ""}</div>${r.exposure ? `<div class="small" title="How traffic from the internet reached this destination">${esc(r.exposure)}</div>` : ""}${r.privatelink ? '<span class="pill" style="--p:var(--accent)" title="A PrivateLink (VPC) endpoint: traffic to a service through its endpoint, a different risk from reaching a host">PrivateLink endpoint</span>' : ""}</td>
       <td>${Number(r.flows).toLocaleString()}</td><td class="small">${esc(when(r.last))}</td>
-      <td>${esc(r.verdict)}<div class="muted small">${esc(r.reason)}</div></td>
+      <td>${esc(r.verdict)}<div class="muted small">${esc(r.reason)}</div>${r.hint && (refusedData.issues || {})[r.hint] ? `<div class="small" style="margin-top:4px"><span class="pill" style="--p:var(--accent)" title="${esc(refusedData.issues[r.hint].cause)}">likely: ${esc(refusedData.issues[r.hint].title)}</span></div>` : ""}</td>
       <td><button class="btn" data-rfix="${shown.indexOf(r)}" title="Who it is, everything it tried, why it was refused, and where a rule letting it in belongs">Fix…</button></td></tr>`).join("")
       || '<tr><td colspan="8" class="muted">Nothing matches.</td></tr>';
     pagerAfter($("refusedRows"), fp.bar);
@@ -4224,7 +4251,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     let f = null;
     try {
       f = await api("/api/refused-fix", {account: r.account, region: r.region, eni: r.eni, src: r.src, proto: r.proto, port: r.port,
-        scan: r.scan, threat: r.threat, tor: r.tor, internal: r.internal, by: r.by, name: r.name, groups: r.groups});
+        scan: r.scan, threat: r.threat, tor: r.tor, internal: r.internal, by: r.by, name: r.name, groups: r.groups, hint: r.hint});
     } catch (e) { f = {error: e.message}; }
     if (fixRow === r) $("fixBody").innerHTML = fixHtml(r, f);
     wireFix(r, f);
@@ -4300,11 +4327,13 @@ section.nodata .card:not(.empty-state) { display: none; }
       <div><span class="muted small">Last refused</span><b style="font-size:14px">${esc(when(r.last))}</b></div>
       <div><span class="muted small">First ever seen</span><b style="font-size:14px">${r.first_ever ? esc(when(r.first_ever)) : "—"}</b>${r.new ? '<span class="small" style="color:var(--bad)">new this week</span>' : r.seen_before ? '<span class="muted small">seen before this window</span>' : ""}</div></div>`;
     const tg = (r.targets || []).length ? r.targets : [{eni: r.eni, dst: r.dst, proto: r.proto, port: r.port, flows: r.flows, kind: r.kind, groups: r.groups, port_class: r.port_class, risky: r.risky, by: r.by, exposure: r.exposure}];
+    const iss = r.hint && refusedData && (refusedData.issues || {})[r.hint];
+    const likely = iss ? `<div class="rec"><h3 style="margin-top:0">Likely cause: ${esc(iss.title)}</h3>${issueHelp(r.hint)}</div>` : "";
     const tried = `<h3>What it tried to reach</h3><p class="muted small" style="margin:0 0 6px">Our interfaces, addresses and ports this source was refused at, busiest first. If these are services it should use, it may need letting in; if it tried many ports or ⚠ risky ones, it is probing: keep refusing it.</p><div class="scroll"><table class="small"><thead><tr><th>Interface</th><th>IP address</th><th>Port</th><th class="num">Flows</th><th>Refused by</th></tr></thead><tbody>${tg.map((t) => `<tr><td><code>${esc(t.eni)}</code><div class="muted">${esc(t.kind)}${t.desc ? " · " + esc(t.desc) : ""}${t.public ? ` · public ${esc(t.public)}` : ""}</div>${t.exposure ? `<div class="small"><b>How it got here:</b> ${esc(t.exposure)}</div>` : ""}</td><td><code>${esc(t.dst)}</code></td><td><code>${esc(PROTO[t.proto] || t.proto)} ${esc(t.port)}</code>${t.risky ? " ⚠" : ""} <span class="muted">${esc(t.port_class)}</span></td><td class="num">${Number(t.flows).toLocaleString()}</td><td>${esc(t.by || "Security group")}</td></tr>`).join("")}</tbody></table></div>${(r.ports || 1) > tg.length ? `<p class="muted small">The ${tg.length} busiest shown; it tried ${Number(r.ports).toLocaleString()} ports on ${Number(r.dsts || 1).toLocaleString()} IP addresses in all.</p>` : ""}`;
     const verdict = `<h3>Why it was refused</h3><p><span class="pill" style="--p:${SEV[r.sev]}">${esc(r.sev)}</span> <b>${esc(r.title || r.verdict)}</b></p><p class="small">${esc(r.reason)}</p>${r.action && r.action !== "None." ? `<p class="small"><b>Suggested:</b> ${esc(r.action)}</p>` : ""}`;
     const srcBox = `<h3>The source: ${esc(r.src)}</h3><div id="fixSrc">${loading("Finding the host behind it…")}</div>`;
     const whoBox = `<h3>Before you let it in: what the estate knows about ${esc(r.src)}</h3><div id="fixWho">${loading("Looking it up across every account…")}</div>`;
-    if (!f || f.error) return `${facts}${srcBox}${verdict}${whoBox}${tried}<div class="rec warn"><b>Where a rule belongs could not be worked out.</b> <span class="small">${esc(f?.error || "")}</span></div>`;
+    if (!f || f.error) return `${facts}${srcBox}${verdict}${likely}${whoBox}${tried}<div class="rec warn"><b>Where a rule belongs could not be worked out.</b> <span class="small">${esc(f?.error || "")}</span></div>`;
     const a = f.asset;
     const asset = a ? `<h3>The destination that refused it</h3><p class="small">${esc(r.src)} was refused by network interface <code>${esc(a.eni)}</code>${a.instance ? ` of instance <code>${esc(a.instance)}</code>` : ""}${a.asg ? ` in auto scaling group <code>${esc(a.asg)}</code>` : ""} · ${esc(a.kind)}${a.description ? " · " + esc(a.description) : ""} · VPC <code>${esc(a.vpc_id)}</code>${r.dst ? ` · address <code>${esc(r.dst)}</code>` : ""}. This is the target, not the source.</p>` : "";
     const groups = f.groups.length ? `<h3>Security groups on the destination ${a ? `<code>${esc(a.eni)}</code>` : "interface"} (the ones that refused it)</h3><div class="scroll"><table class="small"><thead><tr><th>Group</th><th class="num">Interfaces</th><th>Lets in on ${esc(f.proto)} ${esc(f.port)}</th></tr></thead><tbody>${f.groups.map((g) => `<tr><td><b>${esc(g.name)}</b> <code>${esc(g.id)}</code><div class="muted">${esc(g.description)}</div></td><td class="num">${g.interfaces}</td><td>${g.lets_in ? '<span class="pill" style="--p:var(--good)">this source</span>' : g.serves_port ? g.sources.map((x) => `<code>${esc(x)}</code>`).join(" ") : '<span class="muted">nothing on this port</span>'}</td></tr>`).join("")}</tbody></table></div>` : "";
@@ -4320,7 +4349,7 @@ section.nodata .card:not(.empty-state) { display: none; }
         <select id="fixGroup" aria-label="Group to add it to">${f.alternatives.map((x) => `<option value="${esc(x.group)}" ${x.group === rec.group ? "selected" : ""}>${esc(x.name || x.group)} · ${x.interfaces} interface${x.interfaces === 1 ? "" : "s"}${x.serves_port ? ` · already serves ${esc(f.port)}` : ""}${x.group === rec.group && rec.kind === "add" ? " (recommended)" : ""}</option>`).join("")}</select>
         ${alsoHtml(r, f)}<button class="btn ${rec.kind === "add" ? "primary" : ""}" id="fixGo">${rec.kind === "add" ? "Propose this rule" : "Propose anyway"}</button></div>
         <p class="muted small" id="fixMsg" style="margin:6px 0 0">A change request: nothing changes in AWS until a second person approves it and it is applied.</p>` : ""}</div>`;
-    return `<p>${pills(r)} <span class="small">${who}</span></p>${facts}${srcBox}${verdict}${broke}${recBox}${whoBox}${tried}${asset}${groups}`;
+    return `<p>${pills(r)} <span class="small">${who}</span></p>${facts}${srcBox}${verdict}${likely}${broke}${recBox}${whoBox}${tried}${asset}${groups}`;
   }
   // The other interfaces it was refused on, on the same port, whose groups the chosen one does not cover: one group
   // each (only when that interface carries a single group, so the choice is not a guess).
