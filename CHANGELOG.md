@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 5.68.0 - 2026-12-01
+
+- **Common network issues, found automatically** (from the live-prd "random resets" checklist): Valkey / ElastiCache Serverless reader port 6380 blocked, Kafka (MSK IAM) client churn, STS endpoint churn, idle pooled connections reset by RDS, Config Server fetching from GitHub, servers' late resets mistaken for scans, and the Instana agent repository as expected traffic. A card on Rejected traffic gives each one's size a day, the accounts and owners, the busiest sources, and what to check and fix (Explain); **Show rows** filters the table to it. Refused rows carry a *likely* pill and the Fix dialog a **Likely cause** box. Kafka, STS and RDS resets need flow logs read with tcp-flags.
+- **Report ranges are 1.5x to 6x faster**: each slice's rows are filtered and summed once per account, and ranges with the same slices in view share their sums; identical results (the 60 busiest ports now break ties by protocol and port).
+
 ## 5.67.0 - 2026-12-01
 
 - **Approved scanners' scans are left out of Rejected traffic**: IPs of Interest, the charts, the table and *Accounts that need attention* no longer list them. **Show their scans** on the Approved scanners card lists them again, marked *approved scanner*; the table's count says how many are hidden.
