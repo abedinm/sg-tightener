@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 5.63.0 - 2026-12-01
+
+- **Report builds 3 to 4 times faster on large accounts** (46 s to 12 s), with identical results checked against 5.62.0 on real accounts.
+- **Review pages** work out rules, fit, PrivateLink, drift and labels once for all six ranges, and send them to the page once.
+- **Background reports** load each account once for all eight views, not eight times.
+- **Light loads**: each saved slice keeps a copy without its traffic rows, so loads that need no traffic take milliseconds (2.3 s for a large account). Older slices get the copy in small batches in the background.
+- **Plans, group detail and reset detail** load only the rows of their date range, not the year's.
+- **Review pages, rule verdicts and report builds run in processes of their own**, within one memory and CPU budget: a second heavy process starts only while memory is free and the processors are not busy. The same report is never built twice at once.
+- **Pricing** works at most 10 regions at once (was 48 threads).
+- **Lighter polling**: running queries are checked without downloading partial results, an unused bytes column is no longer downloaded, pages stop refreshing while their tab is hidden, and the console answers repeated polls from its last answer until something changes.
+- Smaller: the reset summary is no longer quadratic, address checks are cached, address labels are a look-up per prefix length, every group's rules come in one query, and proposing a remediation reuses the plan already built.
+
 ## 5.62.0 - 2026-11-30
 
 - **A read of many accounts can no longer take over the Mac** (it filled 29 GB of memory and swap and the Mac had to be restarted):

@@ -42,7 +42,7 @@ Usage:
 
 from __future__ import annotations
 
-__version__ = "5.62.0"
+__version__ = "5.63.0"
 
 import argparse
 import bisect

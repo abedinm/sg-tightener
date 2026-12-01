@@ -278,6 +278,7 @@ are listed in the plan under `skipped_groups` with the reason.
 
 | Version | Highlights |
 |---|---|
+| **5.63.0** | Report builds 3-4x faster on large accounts; light loads without traffic rows; review pages, verdicts and report builds in their own processes within one memory and CPU budget; lighter polling |
 | **5.62.0** | Reads can no longer take over the Mac: a fraction of the memory, at most 2 accounts at once with a memory check, no carry-on after a restart; **Stop everything** button; reads only on Wi-Fi by default; **Kafka replies** verdict for MSK brokers and **PrivateLink endpoint** pill; the console answers pages while many accounts are read |
 | **5.61.0** | **IPs of Interest: Scanning Assets** names the destination accounts, marks **self to self** or **cross-account** scanning, and shows **Ports tried** and **Distinct ports tried**; review pages build in the background and never load blank; Outbound fixes load in under a second; bubble charts scale to the values |
 | **5.60.0** | **Remediate goes straight to what to fix**: its own page with a Start here list (critical first, and why); **View details** audit popup on every security group (sources, rules now and after, timeline, interfaces, changes, advice); Details and History as popups; tables and charts explain themselves; connection-reset audit; Sources or Flows charts |
