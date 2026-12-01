@@ -576,6 +576,8 @@ section.nodata .card:not(.empty-state) { display: none; }
     body.print-ins #tab-refused > :not(#fPrintHead):not(#fChartCard):not(#fScanCard):not(#fInsightCard),
     body.print-att #tab-refused > :not(#fPrintHead):not(#fAttention) { display: none !important; }
     body.print-scan #tab-refused > :not(#fPrintHead):not(#fScanCard) { display: none !important; }
+    body.print-extop #tab-over > :not(#oPrintHead):not(#oExtCard) { display: none !important; }
+    body.print-extop #oExtCard > :not(#oExtTopPart) { display: none !important; }
     .screen-only { display: none !important; }
     body.print-scan #fScanCard .acts, body.print-scan #fScanCard [data-scanfix], body.print-scan #fScanCard summary { display: none !important; }
     body.print-audit #auditPrint { display: block !important; }
@@ -598,7 +600,7 @@ section.nodata .card:not(.empty-state) { display: none; }
 <div id="busy" role="progressbar" aria-label="Loading" hidden></div>
 <div id="busyPanel" role="status" aria-live="polite" hidden></div>
 <header>
-  <div class="bar"><h1>Security Group Console</h1><span class="who" id="who"></span><span class="who" id="mode"></span><span class="who" id="stopAll" hidden><button class="btn danger" type="button" id="stopAllBtn">Stop everything</button> <button class="btn sm" type="button" id="stopAllWhy" aria-expanded="false">Explain</button></span></div>
+  <div class="bar"><h1>Security Group Console</h1><span class="who" id="who"></span><span class="who" id="mode"></span><span class="who"><button class="btn sm" type="button" id="bgBtn" hidden aria-expanded="false" title="What the console is doing in the background">Background</button></span><span class="who" id="stopAll" hidden><button class="btn danger" type="button" id="stopAllBtn">Stop everything</button> <button class="btn sm" type="button" id="stopAllWhy" aria-expanded="false">Explain</button></span></div>
   <div class="bar small" id="stopAllHelp" hidden><p style="margin:0"><b>Stop everything</b> stops every flow-log read this console is running: the read of many accounts (while it is priced or reading), every single-account read, and the processes doing the reading. What was read so far is kept, and the next read skips those hours. The scheduled read does not start on its own for 12 hours. It shows while anything is being read or priced.</p></div>
   <nav role="tablist">
     <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
@@ -1015,9 +1017,9 @@ section.nodata .card:not(.empty-state) { display: none; }
     <div class="card" id="oExtCard"><h3 style="margin-top:0">Largest external exposure</h3>
       <p class="muted small">Accounts that let the most of the public internet in, worst first: open to everyone on a remote admin, database, Windows or container port, then external findings, then open to everyone on any port, then the most never-seen public IP addresses let in (anyone's AWS, SaaS and partners, and every other network). Select an account for its five worst rules. <b>Ports open to everyone</b> lists them (risky in red); <b>How it is open</b> says how the internet reaches the interfaces behind them: <b>IGW</b> (a public IP and an internet gateway route: truly open), <b>IGW via load balancer</b>, <b>TGW</b> (no public IP: only what the Transit Gateway routes in), <b>NGW (outbound only)</b> (a NAT gateway: the internet cannot connect in), or no internet path. An open rule behind NGW or no path is not reachable today, but is one public IP away from it.</p>
       <div id="oExt"></div>
-      <h3>The five biggest external risks</h3>
-      <p class="muted small">The individual rules, across every account, that expose the most to the internet, and what to do about each.</p>
-      <div id="oExtTop"></div></div>
+      <div id="oExtTopPart"><div class="card-head" style="margin-top:16px"><h3 style="margin:0">The 20 biggest external risks</h3><span class="acts" style="margin:0"><button class="btn sm screen-only" type="button" id="oExtPdf">Export PDF</button></span></div>
+      <p class="muted small">The individual rules, across every account, that expose the most to the internet, worst first: open to everyone on a risky port, then open to everyone, then by the never-seen public IP addresses they let in times the assets they reach. Each says how it is open (IGW, load balancer, TGW, NGW), who owns the account, and what to do. <b>Export PDF</b> prints just this list: choose "Save as PDF".</p>
+      <div id="oExtTop"></div></div></div>
     <div class="card"><h3 style="margin-top:0">Assets by rating over time, every account</h3><p class="muted small">Each bar counts the assets in each rating at the end of that period. Red shrinking and green growing is the goal; a red step up is a rule widened or a new asset.</p><div id="oRagTime"></div></div>
     <div class="card"><h3 style="margin-top:0">By account</h3><p class="muted small">Worst first. An account is red if any asset is red. <b>Right-sized</b> is the share of its assets rated green; the line marks the target.</p><div id="oAccounts"></div></div>
     <div class="card"><h3 style="margin-top:0">Biggest wins: the rules that would fix the most</h3><p class="muted small">Ranked by never-seen IP addresses times the assets the rule reaches. Tighten these first.</p><div id="oWins"></div></div>
@@ -1210,33 +1212,79 @@ section.nodata .card:not(.empty-state) { display: none; }
   const WAIT_NAME = [["/api/state", "the overview"], ["/api/macro", "every account's figures"], ["/api/refused", "rejected traffic"],
     ["/api/coverage", "flow log coverage"], ["/api/remediation", "the remediation plan"], ["/api/groups", "security groups"],
     ["/api/assets", "assets"], ["/api/verdicts", "rule verdicts"], ["/api/outbound-fixes", "outbound rules"], ["/api/drift", "drift"],
-    ["/api/audit", "the audit log"], ["/api/requests", "change requests"], ["/api/settings", "settings"], ["/api/read", "the read"],
+    ["/api/audit", "the audit log"], ["/api/requests", "change requests"], ["/api/settings", "settings"], ["/api/read/estimate", "the cost of a read"], ["/api/read", "the read"],
     ["/api/ip", "the IP address"], ["/api/profile", "the account profile"], ["/api/sso", "AWS sign-in"], ["/api/health", "health checks"],
     ["/api/activity", "the activity log"], ["/api/scanners", "approved scanners"], ["/api/database", "the database"]];
   const waitName = (p) => (WAIT_NAME.find(([k]) => p.startsWith(k)) || [p, p.split("?")[0].replace("/api/", "")])[1];
   const KIND_NAME = {macro: "account figures", refused: "rejected traffic", seen: "addresses seen", flow: "flow summaries", estimate: "read estimates"};
+  const dur = (sec) => sec >= 3600 ? `${Math.floor(sec / 3600)} h ${Math.round(sec % 3600 / 60)} min` : sec >= 60 ? `${Math.round(sec / 60)} min` : `${Math.max(1, Math.round(sec))} s`;
+  let bgOpen = false;
+  // What runs in the background, from /api/progress: the read and report builds, with how far each has got, when it
+  // should end and a Stop for each. The Background button at the top says how many; the panel opens on it, and by
+  // itself while the page waits more than 1.5 s for an answer.
+  function busyLines(p) {
+    const b = p && p.batch, out = [];
+    if (b && ["running", "pricing", "confirm"].includes(b.status)) {
+      const n = b.status === "pricing" ? (b.accounts || 0) : (b.to_read || 0), d = b.status === "pricing" ? 0 : (b.read || 0);
+      out.push({text: b.status === "pricing" ? `Pricing a read of ${n} accounts` : b.status === "confirm" ? "A read waits for your yes (Overview)" : `Reading flow logs: ${d} of ${n} accounts`,
+        eta: b.eta, f: n ? d / n : 0, stop: "read"});
+    }
+    const groups = new Map();  // builds started together move together: one line for each
+    for (const x of (p && p.builds) || []) {
+      const k = `${x.done}|${x.todo}|${Math.round(x.started || 0)}`, g = groups.get(k) || {...x, keys: [], names: []};
+      g.names.push(`${KIND_NAME[x.kind] || x.kind} ${x.range}`); g.keys.push([x.kind, x.range]); groups.set(k, g);
+    }
+    for (const g of groups.values()) out.push({text: `Building reports (${g.names.slice(0, 3).join(", ")}${g.names.length > 3 ? ` +${g.names.length - 3}` : ""}): ${g.done} of ${g.todo} accounts${g.failed ? `, ${g.failed} failed` : ""}`,
+      eta: g.eta, wait: !g.done, f: g.todo ? g.done / g.todo : 0, stop: g.stopping ? "stopping" : "builds", keys: g.keys});
+    if (p && p.reading_n && !(b && b.status === "running")) out.push({text: `Reading ${p.reading_n} account${p.reading_n === 1 ? "" : "s"}: ${p.reading.slice(0, 3).join(", ")}`, f: null});
+    return out;
+  }
   function drawWaiting() {
     const box = $("busyPanel"), now = Date.now();
     const slow = [...WAITING.values()].filter((w) => now - w.t0 > 1500);
-    if (!slow.length) { box.hidden = true; clearInterval(waitTimer); waitTimer = null; return; }
-    if (now - progAt > 3000) { progAt = now; fetch("/api/progress").then((r) => r.json()).then((p) => { PROG = p && p.now ? p : null; }).catch(() => { PROG = null; }); }
+    if (!slow.length && !bgOpen) { box.hidden = true; if (waitTimer) { clearInterval(waitTimer); waitTimer = null; } return; }
+    if (now - progAt > 3000) { progAt = now; fetch("/api/progress").then((r) => r.json()).then((p) => { PROG = p && p.now ? p : null; drawBg(); }).catch(() => { PROG = null; }); }
     const secs = (t) => `${Math.round((now - t) / 1000)} s`;
-    let h = `<h4>${loading("Waiting for the console")}</h4>` + slow.map((w) => `<div class="bp-row"><span>Loading ${esc(w.name)}</span><span class="muted">${secs(w.t0)}</span></div>`).join("");
-    const p = PROG, b = p && p.batch;
-    const busyWith = [];
-    if (b && ["running", "pricing", "confirm"].includes(b.status)) {
-      const n = b.status === "pricing" ? (b.accounts || 0) : (b.to_read || 0), d = b.status === "pricing" ? 0 : (b.read || 0);
-      busyWith.push([b.status === "pricing" ? `Pricing a read of ${n} accounts` : b.status === "confirm" ? `A read waits for your yes (Overview)` : `Reading flow logs: ${d} of ${n} accounts${b.eta ? `, about ${Math.ceil(b.eta / 60)} min left` : ""}`, n ? d / n : 0]);
-    }
-    const groups = new Map();  // builds started together move together: one line for each
-    for (const x of (p && p.builds) || []) { const k = `${x.done}|${x.todo}|${Math.round(x.started || 0)}`; const g = groups.get(k) || {...x, names: []}; g.names.push(`${KIND_NAME[x.kind] || x.kind} ${x.range}`); groups.set(k, g); }
-    for (const g of groups.values()) busyWith.push([`Building reports (${g.names.slice(0, 3).join(", ")}${g.names.length > 3 ? ` +${g.names.length - 3}` : ""}): ${g.done} of ${g.todo} accounts${g.failed ? `, ${g.failed} failed` : ""}`, g.todo ? g.done / g.todo : 0]);
-    if (p && p.reading_n && !(b && b.status === "running")) busyWith.push([`Reading ${p.reading_n} account${p.reading_n === 1 ? "" : "s"}: ${p.reading.slice(0, 3).join(", ")}`, null]);
-    if (busyWith.length) h += `<h4 style="margin-top:8px">The console is also busy with</h4>` + busyWith.map(([t, f]) => `<div>${esc(t)}</div>${f == null ? "" : `<div class="bp-bar"><i style="width:${Math.round(f * 100)}%"></i></div>`}`).join("");
-    else if (p) h += '<p class="muted small" style="margin:6px 0 0">Nothing else is running: the answer is being worked out.</p>';
+    let h = `<div class="card-head" style="margin:0 0 6px"><h4 style="margin:0">${slow.length ? loading("Waiting for the console") : "Running in the background"}</h4>${bgOpen ? '<button class="btn sm" type="button" id="bgClose">Close</button>' : ""}</div>`
+      + slow.map((w) => `<div class="bp-row"><span>Loading ${esc(w.name)}</span><span class="muted">${secs(w.t0)}</span></div>`).join("");
+    const lines = busyLines(PROG), paused = Object.keys((PROG && PROG.paused) || {});
+    if (lines.length) {
+      if (slow.length) h += '<h4 style="margin-top:8px">The console is also busy with</h4>';
+      h += lines.map((x, i) => `<div class="bp-row"><span>${esc(x.text)}</span>${x.stop === "stopping" ? '<span class="muted">stopping…</span>' : x.stop ? `<button class="btn sm" type="button" data-bgstop="${i}">Stop</button>` : ""}</div>`
+        + (x.f == null ? "" : `<div class="bp-bar"><i style="width:${Math.round(x.f * 100)}%"></i></div>`)
+        + `<div class="small muted" style="margin:-2px 0 6px">${x.wait ? "Waiting for the build before it: one runs at a time" : x.eta ? `About ${dur(x.eta)} left, at the pace so far` : x.f == null ? "" : "Working out how long it will take…"}</div>`).join("");
+    } else if (PROG) h += `<p class="muted small" style="margin:6px 0 0">${slow.length ? "Nothing else is running: the answer is being worked out." : "Nothing is running."}</p>`;
+    if (paused.length) h += `<p class="small" style="margin:6px 0 0">Report builds stopped from here: ${esc(paused.map((k) => k.replace("|", " ")).join(", "))}. They start again by themselves within 30 minutes. <button class="btn sm" type="button" id="bgResume">Resume now</button></p>`;
     box.innerHTML = h;
     box.hidden = false;
+    $("bgClose")?.addEventListener("click", () => { bgOpen = false; $("bgBtn").setAttribute("aria-expanded", "false"); drawWaiting(); });
+    $("bgResume")?.addEventListener("click", (e) => act(e.target, async () => { await api("/api/builds/stop", {resume: true}, true); progAt = 0; drawWaiting(); }));
+    for (const btn of box.querySelectorAll("[data-bgstop]")) btn.addEventListener("click", (e) => act(e.target, async () => {
+      const x = lines[+btn.dataset.bgstop];
+      if (x.stop === "read") await api("/api/read/all/stop", {}, true);
+      else for (const [kind, range] of x.keys) await api("/api/builds/stop", {kind, range}, true);
+      flash(x.stop === "read" ? "The read is stopping: what is read is kept." : "Report builds stopped: what is built is kept, the rest waits 30 minutes or Resume.");
+      progAt = 0; drawWaiting();
+    }));
   }
+  // the Background button: always there while anything runs, with how many things
+  function drawBg() {
+    const n = busyLines(PROG).length, btn = $("bgBtn");
+    btn.hidden = !n && !bgOpen;
+    btn.textContent = n ? `Background: ${n} running` : "Background";
+  }
+  async function pollBg() {
+    try { const p = await (await fetch("/api/progress")).json(); if (p && p.now) { PROG = p; progAt = Date.now(); } } catch (e) { /* the console is restarting */ }
+    drawBg();
+    if (bgOpen) drawWaiting();
+    setTimeout(pollBg, document.hidden ? 30000 : 5000);
+  }
+  $("bgBtn").addEventListener("click", () => {
+    bgOpen = !bgOpen; $("bgBtn").setAttribute("aria-expanded", String(bgOpen));
+    if (bgOpen && !waitTimer) waitTimer = setInterval(drawWaiting, 1000);
+    drawWaiting();
+  });
+  setTimeout(pollBg, 1000);
   async function api(path, body, quiet) {
     const opts = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json", "X-SG-Token": TOKEN}, body: JSON.stringify(body)};
     const wid = ++waitSeq;
@@ -1552,13 +1600,14 @@ section.nodata .card:not(.empty-state) { display: none; }
   const bytesTxt = (n) => n >= 1e12 ? `${(n / 1e12).toFixed(1)} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)} GB` : `${Math.round(n / 1e6)} MB`;
   const money2 = (n) => `US$${Number(n).toLocaleString(undefined, {maximumFractionDigits: n >= 100 ? 0 : 2, minimumFractionDigits: n >= 100 ? 0 : 2})}`;
   async function loadEstimate() {
-    try { EST = await api("/api/read/estimate"); } catch (e) { EST = null; }
+    try { EST = await api("/api/read/estimate", undefined, true); } catch (e) { EST = null; }
+    if (EST && EST.building) setTimeout(loadEstimate, 8000);  // worked out in the background: the cost fills in
     const b = S && S.batch;
     if (S && (!b || ["done", "stopped"].includes(b.status))) drawBatch();
   }
   function costBox() {
     const days = +$("rdDays").value;
-    if (!EST) return `<div class="cost-box"><span class="spin" aria-hidden="true"></span> Working out the AWS cost of reading ${days} day${days === 1 ? "" : "s"}…</div>`;
+    if (!EST || (EST.building && !Object.values(EST.by_days || {}).some((x) => x.accounts))) return `<div class="cost-box"><span class="spin" aria-hidden="true"></span> Working out the AWS cost of reading ${days} day${days === 1 ? "" : "s"}${EST && EST.building ? ` (${EST.building} accounts still to price: see Background at the top)` : ""}…</div>`;
     const x = EST.by_days[String(days)] || {cost: 0, bytes: 0, accounts: 0};
     const short = EST.evidence_days && days < EST.evidence_days ? `<div class="small muted">Under ${EST.evidence_days} days, rules are not yet called unused or ready to tighten: read ${EST.evidence_days} days for those, ideally for the accounts that matter most first.</div>` : "";
     const pick = [...$("rdDays").options].map(o => `<option value="${o.value}"${+o.value === days ? " selected" : ""}>${o.textContent}</option>`).join("");
@@ -2816,6 +2865,14 @@ section.nodata .card:not(.empty-state) { display: none; }
   $("fPdfAtt").addEventListener("click", () => exportRefusedPdf("att"));
   $("fScanPdf").addEventListener("click", () => exportRefusedPdf("scan"));
   $("fPdfWhy").addEventListener("click", () => { const h = $("fPdfHelp"); h.hidden = !h.hidden; $("fPdfWhy").setAttribute("aria-expanded", String(!h.hidden)); });
+  function exportExtTopPdf() {
+    const day = new Date().toISOString().slice(0, 10);
+    $("oPrintHead").innerHTML = `<div class="eyebrow">Security Tightener · external exposure</div><h2 style="margin:2px 0 4px">The 20 biggest external risks</h2>
+      <p class="muted small">Exported ${esc(when(Date.now() / 1000))} · ${esc($("oRange").selectedOptions[0].textContent)} · every account</p>`;
+    printSection("tab-over", `Security Tightener - 20 biggest external risks - ${day}`,
+      () => document.body.classList.add("print-extop"), () => document.body.classList.remove("print-extop"));
+  }
+  $("oExtPdf").addEventListener("click", exportExtTopPdf);
   function exportOverPdf() {
     const day = new Date().toISOString().slice(0, 10);
     $("oPrintHead").innerHTML = `<div class="eyebrow">Security Tightener · over-provisioning report</div><h2 style="margin:2px 0 4px">Over-provisioning: every account, every asset</h2>
@@ -4719,7 +4776,14 @@ section.nodata .card:not(.empty-state) { display: none; }
     drawExternal(A);
     const r = aligned(A, (a, i) => ({red: a.asset_rag_series.red[i] || 0, amber: a.asset_rag_series.amber[i] || 0, green: a.asset_rag_series.green[i] || 0}));
     $("oRagTime").innerHTML = svgStack(r.ts, r.rows, ["red", "amber", "green"], RAGC, RAGN, 180, "Assets");
-    $("oAccounts").innerHTML = `<table class="small"><thead><tr><th>Rating</th><th>Account</th><th>Assets: red, amber, green</th><th>Right-sized</th><th class="num">Over-provisioned</th><th>Change in window</th><th>Trend</th><th class="num">Average per asset</th><th>Worst asset</th><th></th></tr></thead><tbody>${A.map((a) => {
+    drawOverAccounts(A);
+    const wins = A.flatMap((a) => a.top_rules.map((x) => ({...x, a}))).sort((p, q) => q.never * Math.max(1, q.enis) - p.never * Math.max(1, p.enis)).slice(0, 12);
+    $("oWins").innerHTML = wins.length ? `<table class="small"><thead><tr><th>Account</th><th>Group</th><th>Port</th><th>Allows</th><th class="num">Never seen</th><th class="num">Assets reached</th><th></th></tr></thead><tbody>${wins.map((x) => `<tr><td style="white-space:nowrap">${acctLink(x.a)}</td><td>${esc(x.group)} <span class="muted">${esc(x.region)}</span></td><td>${esc(x.ports)}</td><td><code>${esc(x.source)}</code></td><td class="num"><b>${big(x.never)}</b></td><td class="num">${x.enis}</td><td>${x.status === "unused" ? '<span class="pill" style="--p:var(--warn)">remove: nothing used it</span>' : '<span class="pill" style="--p:var(--high)">tighten</span>'}</td></tr>`).join("")}</tbody></table>` : '<p class="muted">Nothing to tighten.</p>';
+    drawAssets(A);
+  }
+  function drawOverAccounts(A) {
+    const op = page("overAcc", A.length, () => drawOverAccounts(A));
+    $("oAccounts").innerHTML = `<table class="small"><thead><tr><th>Rating</th><th>Account</th><th>Assets: red, amber, green</th><th>Right-sized</th><th class="num">Over-provisioned</th><th>Change in window</th><th>Trend</th><th class="num">Average per asset</th><th>Worst asset</th><th></th></tr></thead><tbody>${A.slice(op.a, op.b).map((a) => {
       const n = a.assets_total, w = a.assets[0];
       const stack = n ? `<div class="stack" style="min-width:120px">${["red", "amber", "green"].filter((k) => a.asset_rag[k]).map((k) => `<span style="width:${(a.asset_rag[k] / n) * 100}%;background:${RAGC[k]}" title="${RAGN[k]}: ${a.asset_rag[k]}"></span>`).join("")}</div><div class="muted">${a.asset_rag.red} / ${a.asset_rag.amber} / ${a.asset_rag.green}${a.assets_unlogged ? ` · ${a.assets_unlogged} not logged` : ""}</div>` : '<span class="muted">no logged assets</span>';
       const g = pct(a.asset_rag.green, n);
@@ -4729,9 +4793,7 @@ section.nodata .card:not(.empty-state) { display: none; }
         <td class="num">${big(a.asset_over_avg)}</td><td>${w ? `${esc(w.name || w.eni)} <span class="muted">${big(w.over)}</span>` : ""}</td>
         <td><button class="btn sm primary" data-fix="${esc(a.account)}">Remediate</button></td></tr>`;
     }).join("")}</tbody></table>`;
-    const wins = A.flatMap((a) => a.top_rules.map((x) => ({...x, a}))).sort((p, q) => q.never * Math.max(1, q.enis) - p.never * Math.max(1, p.enis)).slice(0, 12);
-    $("oWins").innerHTML = wins.length ? `<table class="small"><thead><tr><th>Account</th><th>Group</th><th>Port</th><th>Allows</th><th class="num">Never seen</th><th class="num">Assets reached</th><th></th></tr></thead><tbody>${wins.map((x) => `<tr><td style="white-space:nowrap">${acctLink(x.a)}</td><td>${esc(x.group)} <span class="muted">${esc(x.region)}</span></td><td>${esc(x.ports)}</td><td><code>${esc(x.source)}</code></td><td class="num"><b>${big(x.never)}</b></td><td class="num">${x.enis}</td><td>${x.status === "unused" ? '<span class="pill" style="--p:var(--warn)">remove: nothing used it</span>' : '<span class="pill" style="--p:var(--high)">tighten</span>'}</td></tr>`).join("")}</tbody></table>` : '<p class="muted">Nothing to tighten.</p>';
-    drawAssets(A);
+    pagerAfter($("oAccounts").querySelector("table"), op.bar);
   }
   const EXT_N = {aws: "AWS (anyone's)", saas: "SaaS and partners", internet: "Other networks"};
   const extFind = (a) => { const x = a.attention_scope || {}; return ["external", "saas"].reduce((n, k) => n + ((x[k] || {}).critical || 0) + ((x[k] || {}).high || 0), 0); };
@@ -4772,7 +4834,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     unknown: ["not known", "var(--muted)", "the route tables were not read (read the account again)"]};
   function reachCell(reach) {
     const ks = Object.keys(REACH).filter((k) => (reach || {})[k]);
-    if (!ks.length) return '<span class="muted">not known yet</span>';
+    if (!ks.length) return '<span class="muted" title="This account\'s figures were built before this column existed; they are being built again (see Background at the top)">being worked out</span>';
     return ks.map((k) => `<div title="${esc(REACH[k][2])}"><span class="pill" style="--p:${REACH[k][1]}">${esc(REACH[k][0])}</span> <span class="muted">${reach[k]} interface${reach[k] === 1 ? "" : "s"}</span></div>`).join("");
   }
   const EXT_HEAD = (acct) => `<thead><tr>${acct ? "<th>Account</th>" : ""}<th>Risk</th><th>Group</th><th>Port</th><th>Allows</th><th title="How the internet reaches the interfaces this rule covers">How it is open</th><th>Lets in from outside</th><th class="num">Assets reached</th><th>Used by</th></tr></thead>`;
@@ -4791,7 +4853,7 @@ section.nodata .card:not(.empty-state) { display: none; }
         <td class="num"><b>${big(a.ext_now)}</b></td><td class="muted">${["aws", "saas", "internet"].map((k) => big((a.ext_by_cat || {})[k] || 0)).join(" · ")}</td>
         <td><button class="btn sm primary" data-fix="${esc(a.account)}">Remediate</button></td></tr>${det}`;
     }).join("")}</tbody></table>` : '<p class="muted">No account lets the public internet in.</p>';
-    const top = E.flatMap((a) => a.ext_rules.map((x) => ({x, a}))).sort((p, q) => ruleTier(p.x) - ruleTier(q.x) || q.x.never_ext * Math.max(1, q.x.enis) - p.x.never_ext * Math.max(1, p.x.enis)).slice(0, 5);
+    const top = E.flatMap((a) => a.ext_rules.map((x) => ({x, a}))).sort((p, q) => ruleTier(p.x) - ruleTier(q.x) || q.x.never_ext * Math.max(1, q.x.enis) - p.x.never_ext * Math.max(1, p.x.enis)).slice(0, 20);
     $("oExtTop").innerHTML = top.length ? `<table class="small">${EXT_HEAD(true)}<tbody>${top.map(({x, a}) => extRuleRow(x, a)).join("")}</tbody></table>` : '<p class="muted">No rule lets the public internet in.</p>';
   }
   $("oExt").addEventListener("click", (e) => { const b = e.target.closest("[data-ext]"); if (!b || !O) return; const box = $("oExt"); box.dataset.open = box.dataset.open === b.dataset.ext ? "" : b.dataset.ext; drawExternal(O.accounts); });

@@ -114,6 +114,7 @@ def _kind_version(kind: str) -> int:
 
 
 SHOW_OLD = ("refused", "macro")  # reports whose rows from an earlier version are shown while being rebuilt
+PAUSE_BUILDS = 1800  # Stop on the progress panel holds report builds this long (Resume starts them at once)
 REPORT_CACHE_VERSION = 9  # 9: refused flows per period; 5: refused rows carry every target and the verdict; 6, 7: one service is not a scan; 8: the day before
 # a page asking for a report some accounts have no row in yet gets the rows there are at once, and the rest are
 # built in the background (it asks again); tests set SG_NO_WARM and get every row before the answer
@@ -308,6 +309,7 @@ class Console:
         self._reports_mem: dict | None = None
         self._sched_wait = ""  # why a scheduled read due now has not started
         self._builds: dict = {}  # "kind|range" -> progress of the latest report build, for the page and the log
+        self._build_pause: dict = {}  # "kind|range" -> until when Stop on the page holds its builds
         self._report_gen = 0  # counts report rows written: a poll's answer is made again only when it moved
         self._polled: dict = {}  # (path, range) -> (what it depends on, the answer's bytes)
         self.sso = sso
@@ -984,20 +986,30 @@ class Console:
                 else:
                     out[account] = None
                     todo.append((account, mtime))
+        if todo and self._build_pause.get(f"{kind}|{range_key}", 0) > time.time():
+            for a, _ in todo:  # stopped from the page: the last rows stay, nothing is built until the pause ends
+                hit = cache.get(f"{kind}|{range_key}|{a}")
+                out[a] = hit["row"] if hit else None
+            todo = []
         if todo:
-            got = self._build_reports(kind, range_key, [(a, names.get(a, "")) for a, _ in todo])
-            failed = self._builds.get(f"{kind}|{range_key}", {}).get("failed_accounts", set())
-            with self._report_lock:
-                cache = self._report_cache()
-                for (account, mtime), row in zip(todo, got):
-                    if account in failed:  # not kept: an error is not "no flow logs", and the next build tries again
-                        continue
+            mtimes, unsaved = dict(todo), []
+
+            def keep(account, row):  # each row kept as it is built: a stop or a restart part way loses none of them
+                with self._report_lock:
                     out[account] = row
-                    cache[f"{kind}|{range_key}|{account}"] = {"mtime": mtime, "at": now, "row": row}
-                self._save_report_cache([f"{kind}|{range_key}|{a}" for a, _ in todo if a not in failed])
+                    self._report_cache()[f"{kind}|{range_key}|{account}"] = {"mtime": mtimes[account], "at": now, "row": row}
+                    unsaved.append(f"{kind}|{range_key}|{account}")
+                    if len(unsaved) >= 10:
+                        self._save_report_cache(list(unsaved))
+                        unsaved.clear()
+
+            self._build_reports(kind, range_key, [(a, names.get(a, "")) for a, _ in todo], keep)
+            with self._report_lock:
+                if unsaved:
+                    self._save_report_cache(list(unsaved))
         return out, stale
 
-    def _build_reports(self, kind: str, range_key: str, items: list[tuple[str, str]]) -> list:
+    def _build_reports(self, kind: str, range_key: str, items: list[tuple[str, str]], keep=None) -> list:
         """Build each account's row, counting progress in ``self._builds`` for the page and the log. An account whose
         build fails gets no row (None) and its error is kept: one bad account never stops the others."""
         import sg_review
@@ -1018,6 +1030,8 @@ class Console:
                 LOG.warning("report %s %s for %s failed after %.1f s: %s", kind, range_key, account, secs, err)
             elif secs > 30:
                 LOG.info("report %s %s for %s took %.0f s", kind, range_key, account, secs)
+            if keep and not err:  # not kept on error: an error is not "no flow logs", and the next build tries again
+                keep(account, row)
             out.append(row)
 
         args = [(kind, a, n, range_key) for a, n in items]
@@ -1031,6 +1045,9 @@ class Console:
                 # Always in processes of their own, even one account: built in the console's process, a large
                 # account's rows (gigabytes) held its interpreter lock for minutes and stayed in its memory.
                 with REPORT_GATE:
+                    if self._build_pause.get(f"{kind}|{range_key}", 0) > time.time():  # stopped while it waited
+                        st["stop"] = True
+                        return out
                     n = HEAVY.take(min(REPORT_PROCS, len(items)))
                     try:
                         # a process is replaced after a few accounts: one large account leaves gigabytes behind in
@@ -1039,10 +1056,15 @@ class Console:
                                                                        **_child_data_dir(nice=True)) as pool:  # fmt: skip
                             for (_, a, _, _), got in zip(args, pool.imap(sg_review.report_row_safe, args, chunksize=1)):
                                 took(a, got)
+                                if st.get("stop"):  # Stop on the page: the pool is ended, its processes with it
+                                    LOG.info("building %s %s stopped from the page after %d", kind, range_key, st["done"])
+                                    break
                     except Exception:  # processes not available here: build the rest one by one
                         LOG.exception("building %s reports in processes failed after %d; building the rest here",
                                       kind, len(out))
                         for x in args[len(out):]:
+                            if st.get("stop"):
+                                break
                             took(x[1], sg_review.report_row_safe(x))
                     finally:
                         HEAVY.give(n)
@@ -1051,6 +1073,27 @@ class Console:
             LOG.info("built %s %s: %d of %d account(s) in %.0f s, %d failed", kind, range_key, st["done"],
                      st["todo"], st["finished"] - st["started"], st["failed"])
         return out
+
+    def builds_stop(self, body: dict) -> dict:
+        """Stop report builds from the page: every one, or one kind and range ({kind, range}). What is built is
+        kept; the rest waits PAUSE_BUILDS seconds (or {resume: true}) and is built then, from the last rows."""
+        keys = [k for k in set(self._builds) | set(self._build_pause)
+                if not body.get("kind") or k == f"{body.get('kind')}|{body.get('range')}"]
+        if body.get("resume"):
+            for k in keys:
+                self._build_pause.pop(k, None)
+            LOG.info("report builds resumed from the page: %s", ", ".join(keys) or "none")
+            return {"resumed": keys}
+        until = time.time() + PAUSE_BUILDS
+        stopped = []
+        for k in keys:
+            self._build_pause[k] = until
+            st = self._builds.get(k)
+            if st and st.get("finished") is None:
+                st["stop"] = True
+                stopped.append(k)
+        LOG.info("report builds stopped from the page: %s", ", ".join(stopped) or "none running")
+        return {"stopped": stopped, "until": until}
 
     def reports_retry(self, body: dict) -> dict:
         """Forget which accounts failed the last build of a report and build what is missing again, now."""
@@ -1669,26 +1712,36 @@ class Console:
                             or (now - mtime < SETTLING and now - hit["at"] < SETTLING))
                         if not fresh:
                             need.setdefault(account, []).append((kind, range_key))
+            paused = {k for k, u in self._build_pause.items() if u > time.time()}
+            need = {a: [v for v in vs if f"{v[0]}|{v[1]}" not in paused] for a, vs in need.items()}  # Stop on the page
+            need = {a: vs for a, vs in need.items() if vs}
             if not need:
                 return
             items = [(a, names.get(a, ""), vs) for a, vs in need.items()]
-            got = self._build_many(items)
-            with self._report_lock:
-                cache = self._report_cache()
-                keys = []
-                for account, rows in got.items():
+            unsaved: list = []
+
+            def keep(account, rows):  # each account's rows kept as it is built: a stop or restart loses none of them
+                with self._report_lock:
+                    cache = self._report_cache()
                     for (kind, range_key), (row, err, _secs) in rows.items():
                         if err:  # not kept: an error is not "no flow logs", and the next build tries again
                             continue
                         key = f"{kind}|{range_key}|{account}"
                         cache[key] = {"mtime": stamps[account], "at": now, "row": row}
-                        keys.append(key)
-                self._save_report_cache(keys)
+                        unsaved.append(key)
+                    if len(unsaved) >= 40:
+                        self._save_report_cache(list(unsaved))
+                        unsaved.clear()
+
+            self._build_many(items, keep)
+            with self._report_lock:
+                if unsaved:
+                    self._save_report_cache(list(unsaved))
         finally:
             for g in reversed(gates):
                 g.release()
 
-    def _build_many(self, items: list[tuple[str, str, list]]) -> dict:
+    def _build_many(self, items: list[tuple[str, str, list]], keep=None) -> dict:
         """{account: {(kind, range): (row, error, seconds)}}, built a whole account at a time in processes of their
         own, within the memory budget; progress is counted under every view built, for the page and the log."""
         import sg_review
@@ -1710,6 +1763,8 @@ class Console:
                 st["errors"] = (st["errors"] + [{"account": account, "error": f"{v[0]} {v[1]}: {e}", "at": time.time()}
                                                 for v, e in errs])[-5:]  # fmt: skip
             out[account] = rows
+            if keep:
+                keep(account, rows)
 
         try:
             if REPORTS_WAIT or getattr(sg_review.report_row, "__module__", "") != "sg_review":  # tests: here
@@ -1719,12 +1774,17 @@ class Console:
                 import multiprocessing
 
                 with REPORT_GATE:
+                    if st.get("stop"):  # stopped from the page while it waited its turn
+                        return out
                     n = HEAVY.take(min(REPORT_PROCS, len(items)))
                     try:
                         with multiprocessing.get_context("spawn").Pool(n, maxtasksperchild=4,
                                                                        **_child_data_dir(nice=True)) as pool:  # fmt: skip
                             for x, rows in zip(items, pool.imap(sg_review.report_rows_safe, items, chunksize=1)):
                                 took(x[0], rows)
+                                if st.get("stop"):  # Stop on the page: the pool is ended, its processes with it
+                                    LOG.info("report builds stopped from the page after %d of %d", st["done"], st["todo"])
+                                    break
                     finally:
                         HEAVY.give(n)
         finally:
@@ -2435,11 +2495,19 @@ class Console:
         """What the console is doing now, for the page's progress panel: the read, report builds, single reads.
         Cheap: nothing here touches the database or AWS."""
         b = self.batch_status() or {}
-        builds = [{"kind": k.split("|")[0], "range": k.split("|")[1], "done": v.get("done", 0), "todo": v.get("todo", 0),
-                   "failed": v.get("failed", 0), "started": v.get("started")}
-                  for k, v in list(self._builds.items()) if v.get("finished") is None]  # fmt: skip
+        now = time.time()
+        builds = []
+        for k, v in list(self._builds.items()):
+            if v.get("finished") is not None:
+                continue
+            done, todo, t0 = v.get("done", 0), v.get("todo", 0), v.get("started") or now
+            # seconds left at the pace so far; none until a few accounts are done (the first are the slowest)
+            eta = round((now - t0) / done * (todo - done)) if done >= 3 and todo > done else None
+            builds.append({"kind": k.split("|")[0], "range": k.split("|")[1], "done": done, "todo": todo,
+                           "failed": v.get("failed", 0), "started": t0, "eta": eta, "stopping": bool(v.get("stop"))})
+        paused = {k: u for k, u in self._build_pause.items() if u > now}
         reading = [j["account"] for j in list(self.jobs.values()) if j["status"] in ("starting", "running")]
-        return {"now": time.time(), "builds": builds, "reading": reading[:10], "reading_n": len(reading),
+        return {"now": now, "builds": builds, "paused": paused, "reading": reading[:10], "reading_n": len(reading),
                 "batch": {k: b.get(k) for k in ("id", "status", "read", "to_read", "eta", "count", "cost", "accounts")} if b else None}
 
     def batch_status(self) -> dict | None:
@@ -2874,7 +2942,8 @@ class Console:
         and what reads have cost so far."""
         import sg_review
 
-        rows = [r for r in self._reports("estimate", "all", {}).values() if r]
+        got, building = self._reports_soon("estimate", "all", {})  # never waits: the page asks again while building
+        rows = [r for r in got.values() if r]
         out = {}
         for days in sg_review.READ_DAYS:
             known = [r["cost"].get(str(days)) for r in rows if r["rate"] is not None and r["regions"]]
@@ -2883,7 +2952,7 @@ class Console:
                               "bytes": round(sum(b or 0 for b in nbytes))}
         return {"by_days": out, "per_gb": sg_review.INSIGHTS_PER_GB, "evidence_days": sg_review.EVIDENCE_DAYS,
                 "spent": round(sum(r["spent"] for r in rows), 2), "default_days": DEFAULT_DAYS,
-                "unknown": sum(1 for r in rows if r["rate"] is None and r["regions"])}
+                "unknown": sum(1 for r in rows if r["rate"] is None and r["regions"]), "building": building}
 
     def flow_accounts(self) -> list[dict]:
         """Every account in the console with whether its flow logs were read, how many days, or why not."""
@@ -3821,7 +3890,7 @@ def make_handler(console: Console, token: str, port: int):
                      "/api/read/confirm": console.read_confirm, "/api/read/stop": console.read_stop,
                      "/api/read/all": console.read_all, "/api/read/all/confirm": console.read_all_confirm, "/api/schedule": console.set_schedule,
                      "/api/reports/retry": console.reports_retry, "/api/tighten": console.set_tighten_prefs,
-                     "/api/settings": console.set_settings, "/api/scanners": console.set_scanner, "/api/backup": console.backup_now, "/api/dsn-test": console.test_dsn,
+                     "/api/settings": console.set_settings, "/api/scanners": console.set_scanner, "/api/builds/stop": console.builds_stop, "/api/backup": console.backup_now, "/api/dsn-test": console.test_dsn,
                      "/api/read/all/stop": console.read_all_stop, "/api/keys/use": console.keys_use,
                      "/api/stop_all": console.stop_all,
                      "/api/autostart": console.autostart, "/api/athena": console.set_athena,
@@ -3878,7 +3947,7 @@ ACTION_NAMES = {
     "/api/read": "read one account", "/api/read/confirm": "confirmed a read", "/api/read/stop": "stopped a read",
     "/api/read/all": "read many accounts", "/api/read/all/confirm": "confirmed reading many accounts",
     "/api/read/all/stop": "stopped reading many accounts", "/api/stop_all": "stopped everything", "/api/schedule": "changed the scheduled read",
-    "/api/reports/retry": "retried reports", "/api/settings": "changed settings", "/api/scanners": "changed the approved scanners", "/api/backup": "backed up the database",
+    "/api/reports/retry": "retried reports", "/api/settings": "changed settings", "/api/scanners": "changed the approved scanners", "/api/builds/stop": "stopped or resumed report builds", "/api/backup": "backed up the database",
     "/api/dsn-test": "tested a database connection", "/api/keys/use": "signed in with keys on this computer",
     "/api/autostart": "switched Always running", "/api/athena": "changed flow logs in S3 (Athena)", "/api/database/start": "started the database",
 }  # fmt: skip
