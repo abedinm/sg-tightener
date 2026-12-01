@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 5.67.0 - 2026-12-01
+
+- **Approved scanners' scans are left out of Rejected traffic**: IPs of Interest, the charts, the table and *Accounts that need attention* no longer list them. **Show their scans** on the Approved scanners card lists them again, marked *approved scanner*; the table's count says how many are hidden.
+
 ## 5.66.0 - 2026-12-01
 
 - **Background button** at the top while anything runs: the read and each report build, how far each has got, **about how long is left**, and **Stop** for each (what is built is kept; the rest waits 30 minutes, or **Resume now**). The same panel opens by itself when the page waits more than 1.5 s, naming what it waits for.

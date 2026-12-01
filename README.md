@@ -278,6 +278,7 @@ are listed in the plan under `skipped_groups` with the reason.
 
 | Version | Highlights |
 |---|---|
+| **5.67.0** | Approved scanners' scans hidden from Rejected traffic unless Show their scans is ticked |
 | **5.66.0** | Background panel with ETAs and Stop; builds count and keep each account as it finishes; Remediate and read cost never queue; 20 biggest external risks with PDF; By account paged |
 | **5.65.0** | Approved scanner accounts; how each open rule is reached (IGW, load balancer, TGW, NGW) and its ports; how refused internet traffic got in; owners on exposure tables |
 | **5.64.0** | Mixed flow-log formats in one log group read correctly (no more ports as scanners); flow log coverage view; junior account owners; report ranges share one pass; no rebuilds while an account is read |
