@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 5.65.0 - 2026-12-01
+
+- **Approved scanners**: a list of accounts whose hosts scan on purpose (a security team's scanner), on Rejected traffic, or **Approve its account** beside an internal scanning source. Their internal scans show as **Approved scanner** (info), not **Internal scan** (critical), still listed with an *approved scanner* pill. Changes are kept in the database and in the Audit log.
+- **How it is open**: the external exposure tables list the ports open to everyone (risky in red) and how the internet reaches the interfaces behind each open rule: IGW, an internet-facing load balancer, TGW, a VPN gateway, a firewall appliance, peering, NGW (outbound only) or no path. Reads now keep where each subnet's default route goes; until an account is read again, a host without a public IP shows as not known.
+- **How it got here**: refused internet traffic says how it reached the host it was refused at, in the table, IPs of Interest and the Fix dialog.
+- **Owners** on the external exposure tables and on IPs of Interest destination accounts (a clash of two functions' names showed *Owner not looked up yet*).
+
 ## 5.64.0 - 2026-12-01
 
 - **A port no longer shows as an external scanning source**: where two flow logs with different formats write to one log group, each query now reads only its own format's lines. Before, a line in the other format was read with every field shifted (a port as the source, "OK" as the protocol). Rows already read that way are dropped on load: 89% of one account's rows, which also made its reports slow and heavy to build.

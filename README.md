@@ -278,6 +278,7 @@ are listed in the plan under `skipped_groups` with the reason.
 
 | Version | Highlights |
 |---|---|
+| **5.65.0** | Approved scanner accounts; how each open rule is reached (IGW, load balancer, TGW, NGW) and its ports; how refused internet traffic got in; owners on exposure tables |
 | **5.64.0** | Mixed flow-log formats in one log group read correctly (no more ports as scanners); flow log coverage view; junior account owners; report ranges share one pass; no rebuilds while an account is read |
 | **5.63.0** | Report builds 3-4x faster on large accounts; light loads without traffic rows; review pages, verdicts and report builds in their own processes within one memory and CPU budget; lighter polling |
 | **5.62.0** | Reads can no longer take over the Mac: a fraction of the memory, at most 2 accounts at once with a memory check, no carry-on after a restart; **Stop everything** button; reads only on Wi-Fi by default; **Kafka replies** verdict for MSK brokers and **PrivateLink endpoint** pill; the console answers pages while many accounts are read |
