@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 5.66.0 - 2026-12-01
+
+- **Background button** at the top while anything runs: the read and each report build, how far each has got, **about how long is left**, and **Stop** for each (what is built is kept; the rest waits 30 minutes, or **Resume now**). The same panel opens by itself when the page waits more than 1.5 s, naming what it waits for.
+- **Report builds no longer look hung**: each account counts, and its rows are kept, as it finishes, in any order (one large account held the count at 104 of 160 for minutes), so a stop or restart loses nothing built.
+- **Remediate's account list and the read's cost load at once**: these light views are built in the console in milliseconds, never queued behind a full rebuild (they sat on *Loading* for half an hour).
+- **Report workers** can be raised in Settings, Performance (3 on a 32 GB, 10-core Mac, within the shared memory budget).
+- **The 20 biggest external risks**, with **Export PDF** of just that list; **By account** on Over-provisioning in pages of 50.
+
 ## 5.65.0 - 2026-12-01
 
 - **Approved scanners**: a list of accounts whose hosts scan on purpose (a security team's scanner), on Rejected traffic, or **Approve its account** beside an internal scanning source. Their internal scans show as **Approved scanner** (info), not **Internal scan** (critical), still listed with an *approved scanner* pill. Changes are kept in the database and in the Audit log.
