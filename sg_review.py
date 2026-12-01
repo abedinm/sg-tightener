@@ -1960,6 +1960,50 @@ def _state_at(now_entries: set, events: list, t: float) -> tuple[set, bool]:
     return state, known
 
 
+def _digest(c: dict, relevant, covers: dict, cat) -> dict:
+    """One slice's rows as every range takes them, worked out once: each source let in (replies to the account's own
+    connections aside) with its flows and targets ``act`` {src: [flows, {(eni, proto, port): flows}]}, the sources by
+    port class and category ``cls`` {(class, category): {src}}, by port ``pu`` {(proto, port): {category: {src}}},
+    and the refused rows to our ports below EPHEMERAL ``rej`` [(src, flows, target, proto, port)]."""
+    act: dict = {}
+    cls: dict = {}
+    pu: dict = {}
+    rej: list = []
+    for src, dst, eni, proto, dport, action, flows in c["rows"]:  # millions of rows: each step here counts
+        if not src or not relevant(eni, src, dst):
+            continue
+        if action == "ACCEPT":
+            if dport >= EPHEMERAL and not covers[(eni, proto, dport)]:  # worked out for every row in _whole_read
+                continue  # replies to the account's own connections
+            sp = str(proto)
+            k = (eni, sp, dport)
+            x = act.get(src)
+            if x is None:
+                x = act[src] = [0, {}]
+            x[0] += flows
+            t = x[1]
+            t[k] = t.get(k, 0) + flows
+            ct = cat(src)
+            ck = (_port_cls(sp, dport), ct)
+            got = cls.get(ck)
+            if got is None:
+                cls[ck] = {src}
+            else:
+                got.add(src)
+            pk = (sp, dport)
+            d = pu.get(pk)
+            if d is None:
+                d = pu[pk] = {}
+            got = d.get(ct)
+            if got is None:
+                d[ct] = {src}
+            else:
+                got.add(src)
+        elif dport < EPHEMERAL:
+            rej.append((src, flows, (eni, str(proto), dport, dst), proto, dport))
+    return {"act": act, "cls": cls, "pu": pu, "rej": rej}
+
+
 def _whole_read(chunks: list, relevant, groups: dict, enis: dict, covers: dict, today: int) -> dict:
     """What a build takes from every row of the read, whatever its range: the sources seen and when first, the
     accepted rows summed (one per source, destination, interface, protocol and port, with the first and last moment
@@ -2088,7 +2132,13 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     by_class: dict[str, dict] = {"refused": {}, "active": {}}  # kind -> (class, category) -> bin -> sources
     port_use: dict[tuple, dict] = {}  # (proto, port) -> kind -> category -> sources
 
-    cat_of: dict[str, str] = {}  # source -> its category: asked once per source, not for each of millions of rows
+    cat_of: dict[str, str] = share.setdefault("cat_of", {})  # source -> category: once per source, not per row
+
+    def cat(src: str) -> str:
+        got = cat_of.get(src)
+        if got is None:
+            got = cat_of[src] = lab(src)["cat"]
+        return got
 
     def note_port(kind: str, src: str, b: int, proto, port: int) -> None:
         cat = cat_of.get(src)
@@ -2122,32 +2172,80 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         act[src] = {"bins": set(), "flows": 0, "first": x[0], "last": x[1], "days": x[2], "targets": {}, "today": x[3]}
     egress_seen: dict[str, dict] = {}  # eni -> (proto, port) -> destination -> flows, from `read --egress`
     egress_read = 0
-    for c in chunks:
+    # Each slice's rows, filtered and summed once for every range (_digest); a range then adds up the slices in its
+    # view. What does not depend on the range's bins (flows, targets, ports) is kept for the last two sets of
+    # slices: ranges reaching back past the first slice read (a month, three, six, a year of ten days' reads) have
+    # the same slices in view and share it. Each range went through every row of the read again.
+    dig = share.setdefault("dig", {})  # slice index -> its digest, worked out the first time a range needs it
+    view = []
+    for i, c in enumerate(chunks):
         cs = c["s"]
         b = (cs - start) // step if cs >= start else None
-        if b is None or not 0 <= b < nbins:
-            continue
-        for src, dst, eni, proto, dport, action, flows in c["rows"]:  # each step here counts
-            if not src or not relevant(eni, src, dst):
-                continue
-            if action == "ACCEPT":
-                if dport >= EPHEMERAL and not covers[(eni, proto, dport)]:  # worked out for every row in _whole_read
-                    continue  # replies to the account's own connections
-                a = act[src]
-                a["bins"].add(b)
-                a["flows"] += flows
-                k = (eni, str(proto), dport)
-                a["targets"][k] = a["targets"].get(k, 0) + flows
-                note_port("active", src, b, proto, dport)
-            elif dport < EPHEMERAL:
-                _refused(rej, src, b, c, flows, (eni, str(proto), dport, dst))
-                note_port("refused", src, b, proto, dport)
+        if b is not None and 0 <= b < nbins:
+            view.append((i, c, b))
+            if i not in dig:
+                dig[i] = _digest(c, relevant, covers, cat)
+    key = tuple(i for i, _, _ in view)
+    sums_lru = share.setdefault("sums", [])
+    sums = next((v for k, v in sums_lru if k == key), None)
+    if sums is None:
+        tot: dict[str, list] = {}
+        pu: dict[tuple, dict] = {}
+        for i, _, _ in view:
+            for src, (f, t) in dig[i]["act"].items():
+                y = tot.get(src)
+                if y is None:
+                    tot[src] = [f, dict(t)]
+                else:
+                    y[0] += f
+                    tt = y[1]
+                    for k, v in t.items():
+                        tt[k] = tt.get(k, 0) + v
+            for k, by_cat in dig[i]["pu"].items():
+                d = pu.get(k)
+                if d is None:
+                    d = pu[k] = {}
+                for ct, srcs in by_cat.items():
+                    got = d.get(ct)
+                    if got is None:
+                        d[ct] = set(srcs)
+                    else:
+                        got |= srcs
+        sums = (tot, pu)
+        sums_lru.insert(0, (key, sums))
+        del sums_lru[2:]
+    else:
+        sums_lru.sort(key=lambda kv: kv[0] != key)  # most recently used first
+    tot, pu = sums
+    for src, (f, t) in tot.items():
+        a = act[src]
+        a["flows"] = f
+        a["targets"] = dict(t)  # a range's own copy: the shared sums stay as they are
+    for k, by_cat in pu.items():
+        port_use[k] = {"refused": {}, "active": {ct: set(v) for ct, v in by_cat.items()}}
+    m_act = by_class["active"]
+    for i, c, b in view:
+        d = dig[i]
+        for src in d["act"]:
+            act[src]["bins"].add(b)
+        for k, srcs in d["cls"].items():
+            bins_of = m_act.get(k)
+            if bins_of is None:
+                bins_of = m_act[k] = {}
+            got = bins_of.get(b)
+            if got is None:
+                bins_of[b] = set(srcs)
+            else:
+                got |= srcs
+        for src, flows, target, proto, dport in d["rej"]:
+            _refused(rej, src, b, c, flows, target)
+            note_port("refused", src, b, proto, dport)
         if "egr" in c:
             egress_read += 1
             for src, dst, eni, proto, dport, flows in c["egr"]:
                 if src and dst and eni:
-                    d = egress_seen.setdefault(eni, {}).setdefault((str(proto), dport), {})
-                    d[dst] = d.get(dst, 0) + flows
+                    d2 = egress_seen.setdefault(eni, {}).setdefault((str(proto), dport), {})
+                    d2[dst] = d2.get(dst, 0) + flows
         for src, flows, ports, dsts, dst, eni, port, proto in c.get("pub") or []:
             if src and (port < EPHEMERAL or ports > 1):
                 r = _refused(rej, src, b, c, flows, (eni, str(proto), port, dst))
@@ -2183,7 +2281,8 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
         ports.append({"proto": proto, "port": port, "label": _port_label(proto, port), **pc,
                       "refused": {k: len(v) for k, v in use["refused"].items()},
                       "active": {k: len(v) for k, v in use["active"].items()}})  # fmt: skip
-    ports.sort(key=lambda x: -(sum(x["refused"].values()) + sum(x["active"].values())))
+    # ties by protocol and port: the order no longer hangs on which row came first (the 60 kept are the same each time)
+    ports.sort(key=lambda x: (-(sum(x["refused"].values()) + sum(x["active"].values())), x["proto"], x["port"]))
 
     # ---- rules: today's, worked back through the changes for the over-provisioned line
     hist = {r: (x.get("history") or {}) for r, x in doc["regions"].items()}
