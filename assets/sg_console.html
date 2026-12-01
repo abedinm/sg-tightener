@@ -1057,9 +1057,9 @@ section.nodata .card:not(.empty-state) { display: none; }
       <p class="muted small">Refused in each period, one line per kind of source: distinct source IP addresses (<b>Sources</b>) or connection attempts (<b>Flows</b>). Follows the account and time filters above. It ends at <b>Last scanned</b>, the newest flow logs read: later traffic shows after the next read (scheduled on the Overview, or <b>Read</b> there now).</p>
       <div id="fChart"></div></div>
     <div class="card" id="fApprCard"><div class="card-head"><h3 style="margin:0">Approved scanners</h3><span class="muted small" id="fApprNote"></span></div>
-      <p class="muted small" style="margin:0 0 6px">Accounts whose hosts scan on purpose, such as a security team's vulnerability scanner. Their internal scans show as <b>Approved scanner</b> (info) instead of <b>Internal scan</b> (critical), here and in the tables below. Add one by picking its account, or with <b>Approve its account</b> beside an internal scanning source.</p>
-      <div class="acts" style="margin:0 0 6px"><select id="fApprAcct" aria-label="Account to approve as a scanner"></select><input id="fApprNoteIn" type="text" placeholder="Why (e.g. Qualys scanner)" aria-label="Why this account scans" style="width:220px"><button class="btn" type="button" id="fApprAdd">Approve</button><button class="btn sm" type="button" id="fApprWhy" aria-expanded="false">Explain</button></div>
-      <p class="muted small" id="fApprHelp" hidden>An approved account's hosts are expected to scan, so a scan from one of its addresses is not a sign of compromise: its verdict becomes <b>Approved scanner</b> (info) and it no longer counts as critical in <b>Accounts that need attention</b> or the counts on this page. The scan is still listed, with an <b>approved scanner</b> pill, so you can see what it reached. An address whose range is in several accounts is approved only when every one of them is. Only internal scans change: traffic from the internet is unaffected. <b>Remove</b> takes an account off the list; the change shows at once and is kept in the database. Every change is in the Audit log.</p>
+      <p class="muted small" style="margin:0 0 6px">Accounts whose hosts scan on purpose, such as a security team's vulnerability scanner. Their internal scans are left out of everything on this tab (IPs of Interest, the charts, the table and the counts); tick <b>Show their scans</b> to see them, marked <b>approved scanner</b> (info, not critical). Add one by picking its account, or with <b>Approve its account</b> beside an internal scanning source.</p>
+      <div class="acts" style="margin:0 0 6px"><select id="fApprAcct" aria-label="Account to approve as a scanner"></select><input id="fApprNoteIn" type="text" placeholder="Why (e.g. Qualys scanner)" aria-label="Why this account scans" style="width:220px"><button class="btn" type="button" id="fApprAdd">Approve</button><label class="small"><input type="checkbox" id="fApprShow"> Show their scans</label><button class="btn sm" type="button" id="fApprWhy" aria-expanded="false">Explain</button></div>
+      <p class="muted small" id="fApprHelp" hidden>An approved account's hosts are expected to scan, so a scan from one of its addresses is not a sign of compromise: its verdict becomes <b>Approved scanner</b> (info) and it no longer counts as critical in <b>Accounts that need attention</b> or the counts on this page. Its scans are hidden from this tab; <b>Show their scans</b> lists them again, with an <b>approved scanner</b> pill, so you can see what they reached. An address whose range is in several accounts is approved only when every one of them is. Only internal scans change: traffic from the internet is unaffected. <b>Remove</b> takes an account off the list; the change shows at once and is kept in the database. Every change is in the Audit log.</p>
       <div id="fApprList"></div></div>
     <div class="card" id="fScanCard"><div class="card-head"><h3 style="margin:0">IPs of Interest: Scanning Assets</h3><span class="muted small" id="fScanNote"></span></div>
       <div class="acts" style="margin:0 0 6px"><label class="small">Show <select id="fScanN" aria-label="How many source IP addresses to show"><option value="50" selected>top 50</option><option value="100">top 100</option><option value="250">top 250</option><option value="500">top 500</option><option value="1000">top 1,000</option></select> source IP addresses</label>
@@ -3539,6 +3539,7 @@ section.nodata .card:not(.empty-state) { display: none; }
     await setScanner(a, true, $("fApprNoteIn").value.trim());
     $("fApprNoteIn").value = "";
   }));
+  $("fApprShow").addEventListener("change", () => { if (refusedData) { drawAttention(); drawRefused(); } });
   $("fApprWhy").addEventListener("click", () => { const h = $("fApprHelp"); h.hidden = !h.hidden; $("fApprWhy").setAttribute("aria-expanded", String(!h.hidden)); });
   function scheduleRefused(d) {
     const range = $("fRange").value;
@@ -3551,7 +3552,9 @@ section.nodata .card:not(.empty-state) { display: none; }
     // "New" needs flow logs from before the last day: when they start inside it, every source looks new and is not
     const by = new Map(refusedData.accounts.map((a) => [a.account, {...a, flows: 0, crit: 0, high: 0, fresh: 0, inside: 0, listed: 0,
       history: !!(a.first && a.end && a.first < a.end - 2 * 86400)}]));
+    const showAppr = $("fApprShow").checked;
     for (const r of refusedData.rows) {
+      if (r.approved_scanner && !showAppr) continue;  // an approved scanner's scans are expected: not counted
       const s = by.get(r.account);
       if (!s) continue;
       s.listed++;
@@ -3671,9 +3674,10 @@ section.nodata .card:not(.empty-state) { display: none; }
     syncAcctQ();
     const q = $("fQ").value.toLowerCase().trim(), sev = $("fSev").value, acct = $("fAcct").value, risky = $("fRisky").checked, nw = $("fNew").checked, wh = $("fWhere").value;
     const whereOk = (r) => !wh || (wh === "ext" ? !r.internal : wh === "int" ? r.internal : wh === "v6" ? r.v6 : wh === "bad" ? r.threat || r.tor : r.scan);
-    const shown = refusedData.rows.filter((r) => (!sev || r.sev === sev) && (!acct || r.account === acct) && (!risky || r.risky) && (!nw || r.new) && whereOk(r) && (!q ||
+    const showAppr = $("fApprShow").checked, hiddenAppr = showAppr ? 0 : refusedData.rows.filter((r) => r.approved_scanner).length;
+    const shown = refusedData.rows.filter((r) => (showAppr || !r.approved_scanner) && (!sev || r.sev === sev) && (!acct || r.account === acct) && (!risky || r.risky) && (!nw || r.new) && whereOk(r) && (!q ||
       rowText(r).includes(q)));
-    $("fN").textContent = `${shown.length.toLocaleString()} of ${refusedData.rows.length.toLocaleString()}`;
+    $("fN").textContent = `${shown.length.toLocaleString()} of ${refusedData.rows.length.toLocaleString()}${hiddenAppr ? ` (${hiddenAppr.toLocaleString()} from approved scanners hidden)` : ""}`;
     drawRefusedChart(acct);
     $("fInsightNote").textContent = `${shown.length.toLocaleString()} refused source${shown.length === 1 ? "" : "s"}${acct ? "" : ` in ${new Set(shown.map((r) => r.account)).size.toLocaleString()} accounts`}`;
     $("fInsights").innerHTML = insightsHtml(shown, {accounts: !acct, click: true});
