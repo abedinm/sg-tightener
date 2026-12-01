@@ -840,7 +840,10 @@ class Console:
         except (OSError, ValueError):
             got = {}
         fresh = time.time() - 86400
-        owners = {a: v for a, v in got.items() if a in set(accounts) and v.get("at", 0) > fresh and "tags" in v}
+        import sg_review
+
+        owners = {a: {**v, "owner": sg_review.owner_of([{"Key": k, "Value": x} for k, x in v["tags"].items()])}
+                  for a, v in got.items() if a in set(accounts) and v.get("at", 0) > fresh and "tags" in v}  # fmt: skip
         missing = [a for a in accounts if a not in owners]
         if missing and time.time() - self._owner_failed < 600:
             why.append(f"owners not known ({self._owner_why})")
@@ -1767,7 +1770,25 @@ class Console:
             old = sum(1 for a in got_rows if (cache.get(f"refused|{range_key}|{a}") or {}).get("old"))
         return {"range": range_key, "rows": rows, "accounts": accounts, "types": types, "no_flow_logs_read": len(unread),
                 "building": building, "old": old, "build": self.build_status("refused", range_key),
-                "gnames": self._group_names({a["account"] for a in accounts})}
+                "gnames": self._group_names({a["account"] for a in accounts}),
+                "owners": self._owner_names({a["account"] for a in accounts})}
+
+    def _owner_names(self, accounts: set) -> dict:
+        """{account: its owner, the most junior person its tags name}, from the tags looked up for the risk charts
+        (kept a day): never waits on AWS. Worked out from the tags each time, so a change to OWNER_TAGS shows at once."""
+        import sg_review
+
+        try:
+            got = json.loads(self._owners_path().read_text())
+        except (OSError, ValueError):
+            return {}
+        out = {}
+        for a in accounts:
+            tags = (got.get(a) or {}).get("tags") or {}
+            who = sg_review.owner_of([{"Key": k, "Value": v} for k, v in tags.items()])
+            if who:
+                out[a] = who
+        return out
 
     def _group_names(self, accounts: set) -> dict:
         """{group id: name} for these accounts' security groups, from the database; kept ten minutes."""

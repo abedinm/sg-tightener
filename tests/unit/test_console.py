@@ -338,6 +338,10 @@ def test_the_owner_comes_from_the_first_owner_like_tag():
     assert sg_review.owner_of([{"Key": "team", "Value": "core"}, {"Key": "Business-Owner", "Value": "Jo"}]) == "Jo"
     assert sg_review.owner_of([{"Key": "Owner", "Value": "  "}, {"Key": "Team", "Value": "core"}]) == "core"
     assert sg_review.owner_of([{"Key": "CostCentre", "Value": "1"}]) == "" and sg_review.owner_of([]) == ""
+    people = [{"Key": "Linked Executive", "Value": "Exec"}, {"Key": "Divisional Head", "Value": "Div"},
+              {"Key": "Responsible Manager", "Value": "Mgr"}, {"Key": "Platform Custodian", "Value": "Cus"}]
+    assert sg_review.owner_of(people) == "Cus", "the most junior person named, not the executive"
+    assert sg_review.owner_of(people[:3]) == "Mgr"
 
 
 def test_the_risk_charts_get_each_accounts_spend_and_owner(tmp_path, monkeypatch):

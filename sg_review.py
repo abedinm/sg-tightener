@@ -5013,8 +5013,11 @@ def account_spend(ce, days: int = SPEND_DAYS) -> dict[str, float]:
         kw["NextPageToken"] = r["NextPageToken"]
 
 
-OWNER_TAGS = ("owner", "accountowner", "businessowner", "ownername", "owneremail", "technicalowner", "productowner",
-              "teamowner", "contact", "team")  # tag keys read as the account's owner, first found wins (case, - and _ ignored)
+# tag keys read as the account's owner, first found wins (case, spaces, - and _ ignored): a tag naming the owner, then
+# the people tags most junior first (the one who runs the account day to day, not the executive above them)
+OWNER_TAGS = ("owner", "accountowner", "technicalowner", "ownername", "owneremail", "productowner", "teamowner",
+              "platformcustodian", "custodian", "responsiblemanager", "producthead", "linkedhod", "hod",
+              "divisionalhead", "linkedexecutive", "businessowner", "contact", "team")
 
 
 def owner_of(tags: list[dict]) -> str:
