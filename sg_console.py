@@ -931,6 +931,7 @@ class Console:
         import sg_review
 
         now, todo, out, stale = time.time(), [], {}, False
+        reading = self._reading()
         with self._report_lock:
             cache = self._report_cache()
             for account, mtime in sorted(sg_review.stamps().items()):
@@ -939,7 +940,8 @@ class Console:
                     out[account], stale = hit["row"], True
                     if not stale_ok:
                         todo.append((account, mtime))
-                elif hit and (hit["mtime"] == mtime or (now - mtime < SETTLING and now - hit["at"] < SETTLING)):
+                elif hit and (hit["mtime"] == mtime or account in reading
+                              or (now - mtime < SETTLING and now - hit["at"] < SETTLING)):  # fmt: skip
                     out[account] = hit["row"]
                 elif hit and stale_ok:
                     out[account], stale = hit["row"], True
@@ -1619,7 +1621,7 @@ class Console:
         for g in gates:  # always taken in WARM's order: no two holders wait on each other
             g.acquire()
         try:
-            now, need, stamps = time.time(), {}, {}
+            now, need, stamps, reading = time.time(), {}, {}, self._reading()
             with self._report_lock:
                 cache = self._report_cache()
                 for account, mtime in sorted(sg_review.stamps().items()):
@@ -1627,7 +1629,8 @@ class Console:
                     for kind, range_key in views:
                         hit = cache.get(f"{kind}|{range_key}|{account}")
                         fresh = hit and not (kind in AGES and now - hit["at"] > AGES[kind]) and (
-                            hit["mtime"] == mtime or (now - mtime < SETTLING and now - hit["at"] < SETTLING))
+                            hit["mtime"] == mtime or account in reading
+                            or (now - mtime < SETTLING and now - hit["at"] < SETTLING))
                         if not fresh:
                             need.setdefault(account, []).append((kind, range_key))
             if not need:
@@ -1693,6 +1696,12 @@ class Console:
             LOG.info("built %d report view(s): %d of %d account(s) in %.0f s, %d failed", len(views), st["done"],
                      st["todo"], st["finished"] - st["started"], st["failed"])  # fmt: skip
         return out
+
+    def _reading(self) -> set:
+        """Accounts being read, or waiting their turn in a read: their reports are built once, when the read ends.
+        Rebuilt every ten minutes as slices landed, a large account's reports (gigabytes, a core for minutes) were
+        built several times over during one read, for a page nobody may open until it ends."""
+        return {j["account"] for j in list(self.jobs.values()) if j["status"] in ("starting", "running", "queued")}
 
     def _report_cache(self) -> dict:
         if self._reports_mem is None:

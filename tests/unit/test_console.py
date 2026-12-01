@@ -877,6 +877,26 @@ def test_warming_loads_each_account_once_for_every_view(tmp_path, monkeypatch):
     assert loads == [], "rows kept until the account's read changes"
 
 
+def test_an_account_being_read_keeps_its_reports_until_the_read_ends(tmp_path, monkeypatch):
+    loads = []
+    read_at = {"1": time.time() - 3600}
+    monkeypatch.setattr(sg_review, "stamps", lambda: dict(read_at))
+    monkeypatch.setattr(sg_review, "load", lambda a, rows=True: loads.append(a) or {"account": a, "chunks": [], "regions": {}})
+    monkeypatch.setattr(ipintel, "DATA_DIR", tmp_path / "data")
+    c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets("x"))
+    views = (("flow", "all"), ("seen", "all"))
+    c._warm_round({}, views=views)
+    assert loads == ["1"]
+    c.jobs[1] = {"id": 1, "account": "1", "status": "running"}
+    read_at["1"] = time.time() - 900  # slices landed, settled long ago
+    c._warm_round({}, views=views)
+    c._reports_locked("flow", "all", {}, False)
+    assert loads == ["1"], "not built again while its read is still writing slices"
+    c.jobs[1]["status"] = "done"
+    c._warm_round({}, views=views)
+    assert loads == ["1", "1"], "built once the read ends"
+
+
 def test_a_polled_report_is_made_again_only_when_what_it_shows_moved(tmp_path, monkeypatch):
     monkeypatch.setattr(sg_review, "stamps", lambda: {"1": 100.0})
     c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets("x"))
