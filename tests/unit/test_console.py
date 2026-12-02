@@ -592,6 +592,13 @@ def test_remediate_has_an_audit_of_every_rule_before_and_after_and_why():
     assert "function auditWhy" in page and "Download CSV" in page
 
 
+def test_the_page_saves_the_narrowing_settings_on_their_own_route():
+    import pathlib
+    page = (pathlib.Path(__file__).resolve().parents[2] / "assets" / "sg_console.html").read_text(encoding="utf-8")
+    save = page[page.index("async function savePrefs("):][:200]
+    assert 'api("/api/tighten/prefs", body)' in save
+
+
 def test_explain_buttons_look_like_buttons():
     """A quiet (borderless) Explain reads as a label, not a button."""
     import pathlib
