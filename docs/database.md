@@ -115,7 +115,7 @@ python sg_db.py apply --region eu-west-1      # request 12 is marked applied onc
 ```
 
 - The approver must be a different AWS principal from the proposer; rejecting needs a note; only the
-  proposer can cancel. Each step is an audit entry (`request-proposed`, `request-approved`,
+  proposer can cancel (applying an approved group merge cancels it when a rule now names one of its groups). Each step is an audit entry (`request-proposed`, `request-approved`,
   `request-rejected`, `request-cancelled`, then `desired-changed` and `applied`).
 - `add`, `remove`, `exec` and `adopt` create requests. A plan from `sg_tightener plan` or
   `sg_compact plan` becomes one request with `propose --plan plan.json --reason "…"`.

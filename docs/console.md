@@ -143,7 +143,11 @@ The **Remediate** tab is the whole job for one account, for someone who should n
    ports it has, or one more port (never a risky one) from sources it already lets in, and never a public address or
    everyone. The group on the most interfaces is kept; the others' interfaces move onto it and the emptied groups
    stay, on no interface, to delete later. Interfaces in auto scaling groups, EKS, ECS or managed by AWS are never
-   moved, so their groups are never merged.
+   moved, so their groups are never merged. Nor is a group that any rule names as its source or destination (a
+   database group that lets in "the app group", say): moving interfaces between groups would change who that rule
+   lets through. This is checked again against every account the console has read, and against rules approved but
+   not applied yet: proposing such a merge is refused (untick it), and one already approved is cancelled when it
+   is applied. Rules in accounts the console has not read, or has not read lately, are not seen.
 5. **Untick anything sensitive** (a group, or a merge) and **Propose this remediation**. That makes one rule change
    request per region and one merge request per merge, with the reasons written for you. The approver only approves.
 6. **Apply** the rule changes, then **Move N interfaces onto ...** on each merge (Change requests). Each move is

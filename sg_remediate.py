@@ -244,13 +244,28 @@ def after(g: dict, groups: dict) -> set:
     return have
 
 
+def referenced(sources) -> set:
+    """The groups these rule sources (or destinations) name: "sg-..." or, for another account's, "account/sg-..."."""
+    return {s.rpartition("/")[2] for s in sources if s.rpartition("/")[2].startswith("sg-")}
+
+
+def named_in_store(store: sg_db.Store, region: str, ids) -> set:
+    """Which of these groups a rule in the database names. Every account's rules, as another account's group may
+    name one; and the rules wanted as well as those AWS holds, as an approved rule may not be applied yet."""
+    return set(ids) & referenced(x for (x,) in store.db.execute(
+        "SELECT DISTINCT source FROM rules WHERE region = ? AND source LIKE '%sg-%'", (region,)))
+
+
 def find_merges(plan_groups: list[dict], groups: dict, chosen: set | None = None) -> list[dict]:
     """Groups that can become one once tightened: same region, VPC and outbound rules, and every member keeps its
     near enough the same: see _fits. Only groups whose every interface can be moved
-    (not auto scaling, EKS, ECS or AWS-managed) are merged."""
+    (not auto scaling, EKS, ECS or AWS-managed) are merged, and never a group that a rule names as its source or
+    destination: moving interfaces between groups changes who that rule lets through, which no rule here shows."""
+    named = {region: referenced(t[4] for g in gs.values() for d in ("in", "out") for t in g.get(d) or {})
+             for region, gs in groups.items()}  # fmt: skip
     buckets: dict = {}
     for g in plan_groups:
-        if not g["movable"] or (chosen is not None and g["id"] not in chosen):
+        if not g["movable"] or (chosen is not None and g["id"] not in chosen) or g["id"] in named.get(g["region"], ()):
             continue
         outb = frozenset((groups[g["region"]][g["id"]].get("out") or {}).keys())
         buckets.setdefault((g["region"], g["vpc"], outb), []).append((g, after(g, groups)))
@@ -388,6 +403,16 @@ def propose(store: sg_db.Store, account: str, p: dict, groups: dict, assets: dic
     keep = set(chosen)
     picked = [g for g in p["groups"] if g["id"] in keep and g["changes"]]
     merges = [m for m in find_merges(p["groups"], groups, keep) if m["id"] in set(merge_ids)]
+    bad = []  # the plan saw this account's rules in AWS only: said here, by the names the page shows, not left out in silence
+    for m in merges:
+        named = named_in_store(store, m["region"], [x["id"] for x in m["members"]])
+        if named:
+            both = " + ".join(x["name"] for x in m["members"])
+            bad.append(f"{both} ({', '.join(x['name'] + ' ' + x['id'] for x in m['members'] if x['id'] in named)})")
+    if bad:
+        raise RemediateError(f"untick the merge of {'; of '.join(bad)} and propose again: a rule (in another account, or not "
+                             "applied yet) names the group in brackets as its source or destination, so merging would "
+                             "change who that rule lets through")  # fmt: skip
     if not picked and not merges:
         raise RemediateError("nothing chosen to change")
     made = []
@@ -534,12 +559,29 @@ def apply_merge(store: sg_db.Store, ec2, account: str, rid: int, actor: str) -> 
     if r.get("kind") != "merge":
         raise RemediateError(f"request #{rid} is not a merge")
     if r["status"] != "approved":
-        raise RemediateError(f"request #{rid} is {r['status']}: it must be approved by a second person first")
+        raise RemediateError(f"request #{rid} is {r['status']}" + (": it must be approved by a second person first"
+                                                                   if r["status"] == "pending" else f": {r['note']}"
+                                                                   if r["note"] else ""))  # fmt: skip
     region, m = r["region"], r["changes"]
     store.require_enforce(account, "merge security groups")
     ext = sg_db.ensure_current(store, ec2, account, region, actor)
     if ext:
         raise RemediateError(f"{len(ext)} group(s) were changed in AWS outside this tool: Refresh from AWS and review them first")
+    # asked again here: the request may be older than the rule, or than this check
+    named = named_in_store(store, region, [m["target"], *m["members"]])
+    if named:
+        why = (f"{', '.join(sorted(named))} is named as the source or destination of a rule: merging would change who "
+               "that rule lets through, so these groups are not merged")  # fmt: skip
+        with store:  # it can never be applied: closed, so it does not wait on the page for good. Who approved it is kept
+            # only while still approved: another apply may have finished it since it was read above
+            closed = store.db.execute("UPDATE requests SET status = 'cancelled', decided_by = ?, decided_at = ?, "
+                                      "note = TRIM(note || ' ' || ?) WHERE id = ? AND status = 'approved'",
+                                      (actor, sg_db._now(), f"Approved by {sg_db.principal(r['decided_by'])}. Cancelled "
+                                       f"when it came to be applied: {why}", rid)).rowcount  # fmt: skip
+            if closed:
+                store.audit(actor, "tool", "request-cancelled", account, region, ",".join([m["target"]] + m["members"]),
+                            {"request": rid, "named": sorted(named)}, why, r["ticket"])
+        raise RemediateError(f"request #{rid} is {'cancelled' if closed else 'no longer approved'}: {why}")
     have = store.rules(account, region, m["target"], "synced")
     missing = [x for x in m["need"] if sg_db._rule_tuple(x) not in have]
     if missing:
