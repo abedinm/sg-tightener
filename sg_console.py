@@ -560,6 +560,10 @@ class Console:
         import sg_profile
         import sg_review
 
+        try:
+            sg_review._check(account)
+        except KeyError:
+            raise ConsoleError(400, "account is a 12-digit AWS account id") from None
         prof = sg_profile.cached(account)
         if not read and (prof is None or time.time() - prof.get("at", 0) > sg_profile.KEEP):
             return {"account": account, "stale": True, **(prof or {})}
@@ -4240,9 +4244,10 @@ def _read_in_process(account, name, sess, creds, tasks, days, now, stop, progres
 
 def _plan_file(account: str):
     import sg_ipintel
+    import sg_review
     import sg_store
 
-    return sg_store.File(sg_ipintel.DATA_DIR / "plans" / f"{account}.json")
+    return sg_store.File(sg_ipintel.DATA_DIR / "plans" / f"{sg_review._check(account)}.json")
 
 
 def _plan_kept(account: str, key: str) -> dict | None:

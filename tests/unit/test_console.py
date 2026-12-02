@@ -85,6 +85,24 @@ def test_the_page_opens_without_a_token_and_other_sites_are_refused(console):
     assert headers["X-Frame-Options"] == "DENY"
 
 
+def test_a_profile_is_only_read_for_an_account_id_so_it_cannot_name_the_kept_sign_in(console):
+    import sg_store
+
+    sg_store.File(ipintel.DATA_DIR / "sso.json").write_text(json.dumps({"token": {"access": "made-up-token"}}))
+    p = console["port"]
+    for account in ("../sso", "%2e%2e%2fsso", "..%5Csso", f"{ACCOUNT}/../../sso", "sso"):
+        status, body, _ = _req(p, "GET", f"/api/profile?account={account}")
+        assert status == 400 and "12-digit" in body["error"] and "made-up-token" not in json.dumps(body), account
+    assert _req(p, "POST", "/api/profile", {"account": "../sso"})[0] == 400
+    assert _req(p, "GET", f"/api/profile?account={ACCOUNT}")[1] == {"account": ACCOUNT, "stale": True}
+
+
+def test_a_kept_plan_is_only_named_by_an_account_id():
+    with pytest.raises(KeyError):
+        sg_console._plan_file("../sso")
+    assert sg_console._plan_file(ACCOUNT).key.endswith(f"plans/{ACCOUNT}.json")
+
+
 def test_another_host_name_is_refused_so_dns_rebinding_cannot_reach_it(console):
     p = console["port"]
     assert _req(p, "GET", "/api/state", host=f"evil.example:{p}")[0] == 421
