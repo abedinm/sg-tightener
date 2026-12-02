@@ -422,6 +422,18 @@ def _demo_store(tmp_path):
     return sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets("arn:aws:sts::111122223333:assumed-role/Admin/alice"))
 
 
+def test_tighten_and_the_narrowing_settings_have_their_own_post_routes(console, tmp_path, monkeypatch):
+    monkeypatch.setattr(sg_review, "_prefs_file", lambda: tmp_path / "tighten.json")
+    monkeypatch.setattr(sg_review, "_prefs_seen", (None, {}))
+    p = console["port"]
+    # /api/tighten proposes the plan; it needs the flow logs read first (it used to answer as the settings did)
+    status, err, _ = _req(p, "POST", "/api/tighten", {"account": ACCOUNT, "region": REGION})
+    assert status == 409 and "flow logs" in err["error"]
+    status, got, _ = _req(p, "POST", "/api/tighten/prefs", {"max_rules": 120})
+    assert status == 200 and got["max_rules"] == 120
+    assert _req(p, "GET", "/api/tighten")[1]["max_rules"] == 120
+
+
 def test_the_plan_gives_each_rule_its_new_rule_and_what_it_takes_away(tmp_path):
     old = ipintel.DATA_DIR
     try:
