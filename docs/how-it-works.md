@@ -93,8 +93,8 @@ It also records a SHA-256 hash of every group's current rules
    **anything** changed since `plan`, it refuses: you are about to apply a plan
    to a network it was not made for.
 3. For each group in turn: revoke the old rules, authorise the new ones.
-4. On the first AWS error it stops, writes a partial manifest, and prints the
-   exact `revert` command.
+4. On the first error it stops and prints the exact `revert` command. The
+   partial manifest is already written: each call is recorded before it is made.
 5. On success it writes `manifest-<UTC timestamp>.json`.
 
 The region comes from `AWS_REGION` or `AWS_DEFAULT_REGION`, not from the plan,

@@ -141,10 +141,12 @@ Written by `apply` (`manifest-<ts>.json`) and `sg_compact apply`
 }
 ```
 
-The manifest is rewritten after each successful AWS call and records only calls
-that succeeded. When `apply` stops on an error, or is killed, `complete` is
-`false` and `revert` undoes exactly what was done (for example a revoke whose
-authorise then failed).
+The manifest is rewritten before each AWS call, so a call is on disk before it
+can take effect. When `apply` stops on an error, or is killed, `complete` is
+`false` and `revert` undoes what was done (for example a revoke whose authorise
+then failed). The last call listed may not have happened: a call that failed
+stays listed, because an error does not prove it changed nothing, and `revert`
+skips a rule it finds already put back or already gone.
 
 `sg_extend` writes `sg_extend-manifest-<ts>.json` (`sg-extend.manifest/v1`) listing the rules it added
 per group. It is a record for the next tightening cycle, not an input to

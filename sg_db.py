@@ -1041,6 +1041,16 @@ class TrackedEC2:
             raise SystemExit(f"the database has changes for {region} not yet applied (sg_db.py diff --region {region}). "
                              f"Apply them (sg_db.py apply) or put them back before running {tool}.")  # fmt: skip
 
+    def record(self, gid: str) -> None:
+        """Take what AWS now holds for the group as desired and synced when the database says otherwise: after a
+        change whose record failed, or one that turned out to be made already (a second revert)."""
+        live = read_live(self._ec2, self._account, [gid]).get(gid)
+        new = (live or {}).get("rules", {})
+        if any(self._store.rules(self._account, self._region, gid, s) != new for s in ("synced", "desired")):
+            with self._store:
+                self._store.synced(self._account, self._region, gid, live, self._actor, self._tool, "recorded",
+                                   self._reason, desired_too=True)  # fmt: skip
+
     def __getattr__(self, name):
         attr = getattr(self._ec2, name)
         if name not in self.WRITES:

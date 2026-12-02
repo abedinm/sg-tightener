@@ -46,6 +46,7 @@ __version__ = "5.68.0"
 
 import argparse
 import bisect
+import contextlib
 import dataclasses
 import datetime as dt
 import gzip
@@ -2211,18 +2212,44 @@ def _write_json(path: str, payload: dict, by: str | None = None) -> None:
     """Write ``payload``; with ``by`` (a caller ARN, possibly empty) sign it first."""
     if by is not None:
         sign(payload, by)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+    text = json.dumps(payload, indent=2)
+    # written beside the file and moved over it: the file is whole whenever it is read, also after a kill part way.
+    # shortcut: a link or a device is written in place as before (a move would put a plain file where it was), and
+    # the new file takes the default permissions, not the old file's; upgrade if either is ever asked for
+    tmp = f"{path}.tmp" if not os.path.lexists(path) or (os.path.isfile(path) and not os.path.islink(path)) else path
+    try:
+        fh = open(tmp, "w", encoding="utf-8")
+    except OSError:
+        tmp = path  # no file can be made beside it (a folder that takes no new files), so in place as before
+        fh = open(path, "w", encoding="utf-8")
+    try:
+        with fh:
+            fh.write(text)  # a write that fails (a full disk) leaves the file itself as it was
+        if tmp != path:
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                # shortcut: the file is open elsewhere (Windows), so in place as before: a kill part way can cut it
+                # short; upgrade if that is ever seen
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+    finally:
+        if tmp != path and os.path.exists(tmp):
+            with contextlib.suppress(OSError):  # left behind at worst: the failure above is the one to report
+                os.remove(tmp)
 
 
 def apply_plan(plan: dict, region: str, *, manifest_path: str, tool: str = "sg_tightener apply") -> None:
-    """Apply ``plan`` group by group, recording each call that succeeded.
+    """Apply ``plan`` group by group, recording each call before it is made.
 
-    The manifest is rewritten after every successful AWS call, so it always
-    describes exactly what was changed: if a revoke fails nothing is
-    recorded for that group, and if the authorise after a successful revoke
-    fails only the revoke is. ``revert`` then undoes that and nothing more,
-    even if the process is killed part way.
+    The manifest is rewritten before every AWS call, so it lists every change
+    that was or may have been made, even if the process is killed part way or
+    fails right after a call (reading the group back, the database). The call
+    that failed stays listed: an error does not prove it changed nothing (a
+    retry of a call that did arrive is answered "already there"). ``revert``
+    undoes what is listed and skips a change that turns out not to have happened.
+    So if someone adds the very rule a failed authorise lists while apply runs,
+    revert removes it: the state before apply is what it restores.
     """
     current = _current_snapshot_hash(region)
     if current != plan["snapshot_hash"]:
@@ -2242,35 +2269,66 @@ def apply_plan(plan: dict, region: str, *, manifest_path: str, tool: str = "sg_t
         "complete": False,
         "groups": [],
     }
-    aws_errors: tuple = (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError)
     for grp in plan["groups"]:
         gid = grp["group_id"]
         manifest_grp: dict = {"group_id": gid, "revoked": [], "authorised": []}
         try:
             if grp["revoke"]:
-                ec2.revoke_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["revoke"]))
                 # Record the rules as they were, descriptions included.
                 manifest_grp["revoked"] = grp.get("restore") or grp["revoke"]
-                if manifest_grp not in manifest["groups"]:
-                    manifest["groups"].append(manifest_grp)
+                manifest["groups"].append(manifest_grp)
                 _write_json(manifest_path, manifest, by)
+                ec2.revoke_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["revoke"]))
             if grp["authorise"]:
-                ec2.authorize_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["authorise"]))
                 manifest_grp["authorised"] = grp["authorise"]
-                if manifest_grp not in manifest["groups"]:
+                if not grp["revoke"]:
                     manifest["groups"].append(manifest_grp)
                 _write_json(manifest_path, manifest, by)
-        except aws_errors as exc:
-            _write_json(manifest_path, manifest, by)
+                ec2.authorize_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["authorise"]))
+        except Exception as exc:  # noqa: BLE001 - AWS, or what follows a call (the database): the way back is said
             raise SystemExit(
-                f"apply HALTED on {gid}: {exc}\n"
+                f"apply HALTED on {gid}: {type(exc).__name__}: {exc}\n"
                 f"Partial manifest written to {manifest_path}\n"
                 f"Revert: sg_tightener.py revert --manifest {manifest_path}"
-            )
+            ) from exc
 
     manifest["complete"] = True
     _write_json(manifest_path, manifest, by)
     LOG.info("apply complete; manifest written to %s", manifest_path)
+
+
+def _one_by_one(perms: list[dict]) -> Iterator[dict]:
+    """Each source of each permission as a permission of its own."""
+    lists = ("IpRanges", "Ipv6Ranges", "UserIdGroupPairs", "PrefixListIds")
+    for p in perms:
+        for key in lists:
+            for x in p.get(key) or []:
+                yield {**{k: v for k, v in p.items() if k not in lists}, key: [x]}
+
+
+def _settle(call, gid: str, perms: list[dict], settled: str) -> None:
+    """``call`` (an authorise or a revoke) for ``perms``. When AWS answers ``settled`` (a rule is already there,
+    or already gone: the manifest lists a call that never took effect), the call may have done nothing at all,
+    so each rule is then sent on its own and only those already as wanted are skipped."""
+    try:
+        call(GroupId=gid, IpPermissions=perms)
+        return
+    except botocore.exceptions.ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != settled:
+            raise
+    failed = None
+    for one in _one_by_one(perms):
+        try:
+            call(GroupId=gid, IpPermissions=[one])
+        except Exception as exc:  # noqa: BLE001 - the rules after it are still tried: one failure does not hold back the rest
+            if isinstance(exc, botocore.exceptions.ClientError) and exc.response.get("Error", {}).get("Code") == settled:
+                LOG.warning("revert: already as wanted (%s; its description is left as it is) on %s: %s", settled, gid,
+                            json.dumps(one, sort_keys=True))  # fmt: skip
+            else:
+                LOG.warning("revert: this rule could not be settled on %s: %s: %s", gid, json.dumps(one, sort_keys=True), exc)
+                failed = failed or exc
+    if failed:
+        raise failed
 
 
 def revert_from_manifest(manifest_path: str, *, allow_modified: bool = False, tool: str = "sg_tightener revert") -> None:
@@ -2281,22 +2339,29 @@ def revert_from_manifest(manifest_path: str, *, allow_modified: bool = False, to
     check_integrity(manifest, "manifest", manifest_path, allow_modified=allow_modified)
     ec2 = sg_db.track(_client("ec2", manifest["region"]), manifest["region"], tool,
                       reason=f"revert of {os.path.basename(manifest_path)}", strict=False)
-    aws_errors = (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError)
     failures = 0
-    for grp in reversed(manifest["groups"]):
+    for grp in reversed(manifest["groups"]):  # whatever fails (AWS, the database), the groups after it are still restored
         gid = grp["group_id"]
         if grp.get("authorised"):
             try:
-                ec2.revoke_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["authorised"]))
-            except aws_errors as exc:
+                _settle(ec2.revoke_security_group_ingress, gid, _clean_permissions(grp["authorised"]), "InvalidPermission.NotFound")
+            except Exception as exc:  # noqa: BLE001
                 failures += 1
                 LOG.warning("revert: could not revoke the tightened rules on %s: %s", gid, exc)
         if grp.get("revoked"):
             try:
-                ec2.authorize_security_group_ingress(GroupId=gid, IpPermissions=_clean_permissions(grp["revoked"]))
-            except aws_errors as exc:
+                _settle(ec2.authorize_security_group_ingress, gid, _clean_permissions(grp["revoked"]), "InvalidPermission.Duplicate")
+            except Exception as exc:  # noqa: BLE001
                 failures += 1
                 LOG.warning("revert: could not re-authorise original rules on %s: %s", gid, exc)
+        # A rule found already as wanted made no call, so nothing recorded it. Also after a failed step: the change
+        # may have reached AWS with only its record lost, and the next sg_db apply would then take the restored rules
+        # away. The price: a change still waiting in the database for this group is dropped, as any revert drops it
+        try:
+            ec2.record(gid)
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            LOG.warning("revert: could not record %s in the database (run revert again): %s", gid, exc)
     if failures:
         raise SystemExit(f"revert finished with {failures} failed call(s); see the warnings above")
     LOG.info("revert complete")

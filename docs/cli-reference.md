@@ -199,8 +199,10 @@ it was written, and `revert` a manifest edited after `apply` wrote it, unless
 are used with a warning.
 
 The region is read from the plan; `AWS_REGION` is ignored for plans that record one.
-The manifest is rewritten after every successful AWS call, so it always lists
-exactly what was changed.
+The manifest is rewritten before every AWS call, so it lists every change that
+was made, also when `apply` fails or is killed right after one. Its last call
+may not have happened; `revert` allows for that: a rule it finds already put
+back, or already gone, is logged as a warning and is not a failure.
 Writes `manifest-<YYYYMMDDTHHMMSSZ>.json` in the current directory.
 
 ### `revert`
